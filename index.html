@@ -192,8 +192,11 @@
   <!-- ============================ SCORE ============================ -->
   <section id="score" class="dash-section" data-page="score" aria-labelledby="scoreTitle">
     <header class="section-head">
-      <h2 id="scoreTitle" class="section-title">Score</h2>
-      <p class="section-desc">How well you followed your process: discipline, trade selection and daily discipline.</p>
+      <div class="title-info">
+        <h2 id="scoreTitle" class="section-title">Score</h2>
+        <button type="button" class="info-tip" aria-label="About Score" aria-describedby="tipScore" aria-expanded="false">i</button>
+        <span id="tipScore" class="info-tip-text" role="tooltip">How well you followed your process: discipline, trade selection and daily discipline.</span>
+      </div>
     </header>
     <div id="disciplineCard" class="discipline" role="group" aria-label="Discipline Score" hidden></div>
     <div id="outcomeCard" class="discipline outcome-card" role="group" aria-label="Outcome" hidden></div>
@@ -203,25 +206,44 @@
   <!-- ============================ PERFORMANCE OVER TIME ============================ -->
   <section id="performance" class="dash-section" data-page="performance" aria-labelledby="performanceTitle">
     <header class="section-head">
-      <h2 id="performanceTitle" class="section-title">Performance</h2>
-      <p class="section-desc">How the account grew, how deep it fell, whether wins are big enough for the win rate, and where the edge is and is not.</p>
+      <div class="title-info">
+        <h2 id="performanceTitle" class="section-title">Performance</h2>
+        <button type="button" class="info-tip" aria-label="About Performance" aria-describedby="tipPerformance" aria-expanded="false">i</button>
+        <span id="tipPerformance" class="info-tip-text" role="tooltip">How the account grew, how deep it fell, whether wins are big enough for the win rate, and where the edge is and is not.</span>
+      </div>
     </header>
     <div class="grid">
       <article id="equity" class="panel span-12">
         <div class="panel-head">
-          <div><h3>Equity Curve</h3><span class="hint">Cumulative all-in P&amp;L per trade (green above $0, red below) with running peak. Shaded bands group trades by trading day.<span class="filter-note" hidden> Filtered set, starts at $0.</span></span></div>
+          <div class="title-info">
+            <h3>Equity Curve</h3>
+            <button type="button" class="info-tip" aria-label="About Equity Curve" aria-describedby="tipEquity" aria-expanded="false">i</button>
+            <span id="tipEquity" class="info-tip-text" role="tooltip">Cumulative all-in P&amp;L per trade (green above $0, red below) with running peak. Shaded bands group trades by trading day.<span class="filter-note" hidden> Filtered set, starts at $0.</span></span>
+          </div>
           <div id="equityToggle" class="toggle" role="group" aria-label="Equity chart type">
             <button type="button" class="active" data-type="line" aria-pressed="true">Line</button>
             <button type="button" data-type="bar" aria-pressed="false">Bar</button>
           </div>
         </div>
         <div class="chart-box tall"><canvas id="equityChart" role="img" aria-label="Equity curve"></canvas></div>
-        <div class="panel-head sub-head"><h3>Drawdown</h3><span class="hint">Distance from the running equity peak<span class="filter-note" hidden> Filtered set, starts at $0.</span></span></div>
+      </article>
+      <article id="drawdown" class="panel span-12">
+        <div class="panel-head">
+          <div class="title-info">
+            <h3>Drawdown</h3>
+            <button type="button" class="info-tip" aria-label="About Drawdown" aria-describedby="tipDrawdown" aria-expanded="false">i</button>
+            <span id="tipDrawdown" class="info-tip-text" role="tooltip">Distance from the running equity peak<span class="filter-note" hidden> Filtered set, starts at $0.</span></span>
+          </div>
+        </div>
         <div class="chart-box short"><canvas id="drawdownChart" role="img" aria-label="Drawdown chart"></canvas></div>
       </article>
       <article id="pnl" class="panel span-12">
         <div class="panel-head">
-          <div><h3>P&amp;L Per Trade</h3><span class="hint">Net all-in P&amp;L of each trade. Click "Avg per trade" in the legend to show the average (expectancy).</span></div>
+          <div class="title-info">
+            <h3>P&amp;L Per Trade</h3>
+            <button type="button" class="info-tip" aria-label="About P&amp;L Per Trade" aria-describedby="tipPnl" aria-expanded="false">i</button>
+            <span id="tipPnl" class="info-tip-text" role="tooltip">Net all-in P&amp;L of each trade. Click "Avg per trade" in the legend to show the average (expectancy).</span>
+          </div>
           <div id="pnlToggle" class="toggle" role="group" aria-label="P&amp;L chart type">
             <button type="button" data-type="line" aria-pressed="false">Line</button>
             <button type="button" class="active" data-type="bar" aria-pressed="true">Bar</button>
@@ -231,7 +253,11 @@
       </article>
       <article id="pnlPeriod" class="panel span-12">
         <div class="panel-head">
-          <div><h3>P&amp;L By Period</h3><span class="hint">Net P&amp;L per trading day, Mon&ndash;Sun week or calendar month</span></div>
+          <div class="title-info">
+            <h3>P&amp;L By Period</h3>
+            <button type="button" class="info-tip" aria-label="About P&amp;L By Period" aria-describedby="tipPeriod" aria-expanded="false">i</button>
+            <span id="tipPeriod" class="info-tip-text" role="tooltip">Net P&amp;L per trading day, Mon&ndash;Sun week or calendar month</span>
+          </div>
           <div id="periodToggle" class="toggle" role="group" aria-label="P&amp;L period">
             <button type="button" class="active" data-period="daily" aria-pressed="true">Daily</button>
             <button type="button" data-period="weekly" aria-pressed="false">Weekly</button>
@@ -271,6 +297,14 @@
         <div class="chart-box short"><canvas id="setupChart" role="img" aria-label="Performance by setup"></canvas></div>
         <div id="setupTable" class="table-wrap"></div>
       </article>
+      <article class="panel span-6">
+        <div class="panel-head"><h3>Best Trades</h3><span class="hint">Top 5 by net P&amp;L</span></div>
+        <div id="bestTable" class="table-wrap"></div>
+      </article>
+      <article class="panel span-6">
+        <div class="panel-head"><h3>Worst Trades</h3><span class="hint">Bottom 5 by net P&amp;L</span></div>
+        <div id="worstTable" class="table-wrap"></div>
+      </article>
       <article class="panel span-12">
         <div class="panel-head"><h3>Behaviour Tags</h3><span class="hint">Tags derived from trade timing (a trade can carry several)</span></div>
         <div id="tagTable" class="table-wrap"></div>
@@ -281,8 +315,11 @@
   <!-- ============================ CALENDAR ============================ -->
   <section id="calendar" class="dash-section" data-page="calendar" aria-labelledby="calendarTitle">
     <header class="section-head">
-      <h2 id="calendarTitle" class="section-title">Calendar</h2>
-      <p class="section-desc">Review your trading days: daily P&amp;L and trades, and the trades behind each day.</p>
+      <div class="title-info">
+        <h2 id="calendarTitle" class="section-title">Calendar</h2>
+        <button type="button" class="info-tip" aria-label="About Calendar" aria-describedby="tipCalendar" aria-expanded="false">i</button>
+        <span id="tipCalendar" class="info-tip-text" role="tooltip">Review your trading days: daily P&amp;L and trades, and the trades behind each day.</span>
+      </div>
     </header>
     <div class="grid">
       <article id="calendarPanel" class="panel span-12">
@@ -307,8 +344,11 @@
   <!-- ============================ STREAK ============================ -->
   <section id="streak" class="dash-section" data-page="streak" aria-labelledby="streakTitle">
     <header class="section-head">
-      <h2 id="streakTitle" class="section-title">Streak</h2>
-      <p class="section-desc">Winning and losing streaks, and how they cluster across your trade sequence.</p>
+      <div class="title-info">
+        <h2 id="streakTitle" class="section-title">Streak</h2>
+        <button type="button" class="info-tip" aria-label="About Streak" aria-describedby="tipStreak" aria-expanded="false">i</button>
+        <span id="tipStreak" class="info-tip-text" role="tooltip">Winning and losing streaks, and how they cluster across your trade sequence.</span>
+      </div>
     </header>
     <div class="grid">
       <article id="streaks" class="panel span-12">
@@ -326,8 +366,11 @@
   <!-- ============================ INSIGHTS ============================ -->
   <section id="insights" class="dash-section" data-page="insights" aria-labelledby="insightsTitle">
     <header class="section-head">
-      <h2 id="insightsTitle" class="section-title">Insights</h2>
-      <p class="section-desc">What the numbers say about your habits, and what to change first.</p>
+      <div class="title-info">
+        <h2 id="insightsTitle" class="section-title">Insights</h2>
+        <button type="button" class="info-tip" aria-label="About Insights" aria-describedby="tipInsights" aria-expanded="false">i</button>
+        <span id="tipInsights" class="info-tip-text" role="tooltip">What the numbers say about your habits, and what to change first.</span>
+      </div>
     </header>
     <div class="grid">
       <article id="psychology" class="panel span-6">
@@ -358,71 +401,58 @@
   <!-- ============================ TRADES ============================ -->
   <section id="trades" class="dash-section" data-page="trades" aria-labelledby="tradeLogTitle">
     <header class="section-head">
-      <h2 id="tradeLogTitle" class="section-title">Trades</h2>
-      <p class="section-desc">Review individual trades: the trades that moved the account most, then the full log.</p>
+      <div class="title-info">
+        <h2 id="tradeLogTitle" class="section-title">Trades</h2>
+        <button type="button" class="info-tip" aria-label="About Trades" aria-describedby="tipTrades" aria-expanded="false">i</button>
+        <span id="tipTrades" class="info-tip-text" role="tooltip">Every trade passing the active filters. Click a header to sort. Search also matches hidden Setup and Notes; use #3 to find Trade No 3.</span>
+      </div>
     </header>
 
     <div class="grid">
-      <article class="panel span-6">
-        <div class="panel-head"><h3>Best Trades</h3><span class="hint">Top 5 by net P&amp;L</span></div>
-        <div id="bestTable" class="table-wrap"></div>
-      </article>
-      <article class="panel span-6">
-        <div class="panel-head"><h3>Worst Trades</h3><span class="hint">Bottom 5 by net P&amp;L</span></div>
-        <div id="worstTable" class="table-wrap"></div>
+      <article class="panel span-12">
+        <div class="tradelog-controls">
+          <div class="tl-field">
+            <label for="tradeLogSearch" class="f-label">Search</label>
+            <input type="search" id="tradeLogSearch" class="f-input" placeholder="Symbol, side, setup, notes, or Trade No (e.g. #3)" autocomplete="off">
+          </div>
+          <div id="tradeColFilter" class="tl-cols">
+            <button type="button" id="tradeColBtn" class="f-input ms-btn" aria-haspopup="true" aria-expanded="false" aria-controls="tradeColMenu">Columns</button>
+            <div id="tradeColMenu" class="ms-menu tl-col-menu" role="group" aria-label="Column options" hidden>
+              <div class="tl-col-actions">
+                <button type="button" id="tradeColAll" class="btn ghost">Show all</button>
+                <button type="button" id="tradeColReset" class="btn ghost">Reset to default</button>
+              </div>
+              <div id="tradeColList"></div>
+            </div>
+          </div>
+          <div class="tl-field">
+            <label for="tradeLogPageSize" class="f-label">Rows per page</label>
+            <select id="tradeLogPageSize" class="f-input">
+              <option value="10" selected>10</option>
+              <option value="25">25</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+              <option value="all">All</option>
+            </select>
+          </div>
+          <button type="button" id="tradeLogExport" class="btn ghost">Export CSV</button>
+        </div>
+
+        <div id="tradeLogTable" class="table-wrap tradelog-scroll"></div>
+
+        <div id="tradeLogPager" class="tradelog-pager">
+          <button type="button" class="btn ghost" data-page="prev">Previous</button>
+          <span id="tradeLogStatus" class="hint" role="status" aria-live="polite"></span>
+          <button type="button" class="btn ghost" data-page="next">Next</button>
+        </div>
       </article>
     </div>
-
-    <details id="allTradesBox" class="collapsible" open>
-      <summary><h3 class="collapse-title">All Trades</h3><span class="hint">Every trade passing the active filters. Click a header to sort. Search also matches hidden Setup and Notes; use #3 to find Trade No 3.</span></summary>
-      <div class="grid">
-        <article class="panel span-12">
-          <div class="tradelog-controls">
-            <div class="tl-field">
-              <label for="tradeLogSearch" class="f-label">Search</label>
-              <input type="search" id="tradeLogSearch" class="f-input" placeholder="Symbol, side, setup, notes, or Trade No (e.g. #3)" autocomplete="off">
-            </div>
-            <div id="tradeColFilter" class="tl-cols">
-              <button type="button" id="tradeColBtn" class="f-input ms-btn" aria-haspopup="true" aria-expanded="false" aria-controls="tradeColMenu">Columns</button>
-              <div id="tradeColMenu" class="ms-menu tl-col-menu" role="group" aria-label="Column options" hidden>
-                <div class="tl-col-actions">
-                  <button type="button" id="tradeColAll" class="btn ghost">Show all</button>
-                  <button type="button" id="tradeColReset" class="btn ghost">Reset to default</button>
-                </div>
-                <div id="tradeColList"></div>
-              </div>
-            </div>
-            <div class="tl-field">
-              <label for="tradeLogPageSize" class="f-label">Rows per page</label>
-              <select id="tradeLogPageSize" class="f-input">
-                <option value="10" selected>10</option>
-                <option value="25">25</option>
-                <option value="50">50</option>
-                <option value="100">100</option>
-                <option value="all">All</option>
-              </select>
-            </div>
-            <button type="button" id="tradeLogExport" class="btn ghost">Export CSV</button>
-          </div>
-
-          <div id="tradeLogTable" class="table-wrap tradelog-scroll"></div>
-
-          <div id="tradeLogPager" class="tradelog-pager">
-            <button type="button" class="btn ghost" data-page="prev">Previous</button>
-            <span id="tradeLogStatus" class="hint" role="status" aria-live="polite"></span>
-            <button type="button" class="btn ghost" data-page="next">Next</button>
-          </div>
-        </article>
-      </div>
-    </details>
   </section>
 
 </div>
 </main>
 
-<footer class="footer">
-  <p>All figures are net of commission and swap (all-in), computed from the loaded file. Nothing leaves your browser.</p>
-</footer>
+<footer class="footer"></footer>
 
 <div id="dropOverlay" class="drop-overlay" hidden>Drop trades CSV to analyse</div>
 

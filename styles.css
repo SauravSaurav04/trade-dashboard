@@ -59,7 +59,7 @@ code { font-family: var(--mono); background: var(--panel-2); padding: 1px 5px; b
 }
 .nav {
   --fl: 0px; --fr: 0px;
-  display: flex; gap: 2px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none;
+  display: flex; gap: 2px; flex: 0 1 auto; margin-left: auto; min-width: 0; overflow-x: auto; scrollbar-width: none;
   -webkit-mask-image: linear-gradient(to right, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
   mask-image: linear-gradient(to right, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
 }
@@ -72,6 +72,7 @@ code { font-family: var(--mono); background: var(--panel-2); padding: 1px 5px; b
 .nav a:hover { color: var(--text); background: var(--panel); }
 .nav a.active { color: #fff; background: var(--panel-2); box-shadow: inset 0 -2px 0 var(--blue); }
 .actions { display: flex; align-items: center; gap: 10px; margin-left: auto; flex: none; }
+.nav:not([hidden]) + .actions { margin-left: 0; }
 
 .filter-strip {
   order: 4; flex: 1 0 100%; display: flex; align-items: center; gap: 10px; min-width: 0;
@@ -105,6 +106,7 @@ html:not(.printing) section[data-page]:not(.is-active) { display: none !importan
 .section-head { margin: 4px 2px 12px; }
 .section-title { font-size: 18px; font-weight: 700; letter-spacing: 0.2px; }
 .section-desc { color: var(--muted); font-size: 13px; margin-top: 2px; }
+.section-head .title-info { gap: 8px; }
 
 .collapsible { margin-bottom: 14px; }
 .collapsible > summary {
@@ -527,9 +529,36 @@ button.cal-day.selected { box-shadow: 0 0 0 2px var(--blue); }
 .score-sep { margin: 10px 0; border: 0; border-top: 1px solid var(--tip-line); }
 .score-total { display: flex; justify-content: space-between; font-weight: 600; }
 .score-total strong { font-size: 15px; }
-[data-theme="light"] .score-tip { --tip-bg: #fff; --tip-fg: #1f2937; --tip-muted: #6b7280; --tip-line: rgba(0, 0, 0, 0.1); --tip-shadow: 0 10px 30px rgba(0, 0, 0, 0.15), 0 2px 6px rgba(0, 0, 0, 0.08); }
-[data-theme="dark"] .score-tip { --tip-bg: #1a1e2b; --tip-fg: #e6e8ee; --tip-muted: #9aa4b2; --tip-line: rgba(255, 255, 255, 0.12); }
+[data-theme="light"] .score-tip, [data-theme="light"] .info-tip-text { --tip-bg: #fff; --tip-fg: #1f2937; --tip-muted: #6b7280; --tip-line: rgba(0, 0, 0, 0.1); --tip-shadow: 0 10px 30px rgba(0, 0, 0, 0.15), 0 2px 6px rgba(0, 0, 0, 0.08); }
+[data-theme="dark"] .score-tip, [data-theme="dark"] .info-tip-text { --tip-bg: #1a1e2b; --tip-fg: #e6e8ee; --tip-muted: #9aa4b2; --tip-line: rgba(255, 255, 255, 0.12); }
 @media (prefers-reduced-motion: reduce) { .score-tip { transition: none; transform: none; } }
+
+/* Title + "i" button + tooltip text. One reusable pattern; positioned and toggled by wireInfoTips() in script.js. */
+.title-info { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.info-tip {
+  position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center;     width: 12px; height: 12px; padding: 0;
+  border: 1px solid var(--muted); border-radius: 50%; background: transparent; color: var(--muted); cursor: pointer;
+    font: italic 700 8px/1 Georgia, "Times New Roman", serif; transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+  .info-tip::after { content: ""; position: absolute; inset: -10px; }
+/* Heading text sits ~1px below its line box centre (caps/x-height vs. descender space), so nudge the icon to the text's visual centre. */
+.info-tip { top: 1px; } /* larger touch target */
+.info-tip:hover, .info-tip:focus-visible, .info-tip[aria-expanded="true"] { color: var(--text); border-color: var(--text); background: rgba(255, 255, 255, 0.08); }
+[data-theme="light"] .info-tip:hover, [data-theme="light"] .info-tip:focus-visible, [data-theme="light"] .info-tip[aria-expanded="true"] { background: rgba(0, 0, 0, 0.06); }
+.info-tip:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.info-tip-text {
+  --tip-bg: #1a1e2b; --tip-fg: #e6e8ee; --tip-muted: #9aa4b2; --tip-line: rgba(255, 255, 255, 0.12);
+  --tip-shadow: 0 10px 30px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.3);
+  position: fixed; top: 0; left: 0; z-index: 1000; width: max-content; max-width: min(360px, calc(100vw - 16px)); padding: 10px 12px; box-sizing: border-box;
+  background: var(--tip-bg); color: var(--tip-fg); border: 1px solid var(--tip-line); border-radius: 10px; box-shadow: var(--tip-shadow);
+  font: 400 12.5px/1.45 var(--font); letter-spacing: normal; text-transform: none; text-align: left; white-space: normal;
+  opacity: 0; visibility: hidden; pointer-events: none; transform: translateY(4px);
+  transition: opacity 0.15s ease, transform 0.15s ease, visibility 0s linear 0.15s;
+}
+.info-tip-text.below { transform: translateY(-4px); }
+.info-tip-text.show { opacity: 1; visibility: visible; transform: translateY(0); transition-delay: 0s; }
+.info-tip-text .filter-note:not([hidden]) { display: block; margin-top: 4px; }
+@media (prefers-reduced-motion: reduce) { .info-tip-text { transition: none; transform: none; } }
 /* ---------- All Trades table ---------- */
 .tradelog-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-bottom: 4px; }
 .tl-field { display: flex; flex-direction: column; gap: 5px; }
@@ -615,7 +644,7 @@ button.cal-day.selected { box-shadow: 0 0 0 2px var(--blue); }
 .text-list li strong { color: var(--text); }
 ul.text-list { list-style: square; }
 
-.footer { text-align: center; color: var(--muted); padding: 18px 24px 30px; font-size: 12.5px; }
+.footer { text-align: center; color: var(--muted); padding: 0 24px 16px; font-size: 12.5px; }
 
 .empty-state {
   max-width: 560px; margin: 12vh auto 0; padding: 32px 28px; text-align: center;

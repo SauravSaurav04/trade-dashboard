@@ -3325,8 +3325,79 @@ function readFile(file) {
   reader.readAsText(file);
 }
 
+/**
+ * Reusable "i" info tooltips: any `.info-tip` button shows the `.info-tip-text` named by its aria-describedby.
+ * Shown on hover and keyboard focus; a click/tap pins it open (touch devices). Escape or clicking elsewhere closes it.
+ * The tip is position:fixed, placed above the icon (below when there is no room) and follows it while scrolling.
+ */
+function wireInfoTips() {
+  const tipOf = btn => document.getElementById(btn.getAttribute('aria-describedby'));
+  const hide = btn => {
+    const tip = tipOf(btn);
+    if (tip) tip.classList.remove('show');
+    btn.setAttribute('aria-expanded', 'false');
+    delete btn.dataset.pinned;
+  };
+  const hideAll = except => document.querySelectorAll('.info-tip[aria-expanded="true"]').forEach(b => { if (b !== except) hide(b); });
+  const place = (btn, tip) => {
+    const r = btn.getBoundingClientRect();
+    const w = tip.offsetWidth, h = tip.offsetHeight, gap = 8, margin = 8;
+    // Prefer the empty header space to the right of the icon (covers neither the chart nor the toggle); else above, else below.
+    const head = btn.closest('.panel-head, .section-head');
+    const side = head && head.querySelector(':scope > :not(.title-info)');
+    const limit = Math.min(window.innerWidth - margin, side ? side.getBoundingClientRect().left - gap : Infinity);
+    const right = r.right + gap + w <= limit;
+    const above = r.top - h - gap >= margin;
+    let top, left;
+    if (right) {
+      top = r.top + r.height / 2 - h / 2;
+      left = r.right + gap;
+    } else {
+      top = above ? r.top - h - gap : r.bottom + gap;
+      left = r.left + r.width / 2 - w / 2;
+    }
+    tip.style.top = `${Math.max(margin, Math.min(top, window.innerHeight - h - margin))}px`;
+    tip.style.left = `${Math.max(margin, Math.min(left, window.innerWidth - w - margin))}px`;
+    tip.classList.toggle('below', !right && !above);
+  };
+  const show = btn => {
+    const tip = tipOf(btn);
+    if (!tip) return;
+    hideAll(btn);
+    place(btn, tip);
+    tip.classList.add('show');
+    btn.setAttribute('aria-expanded', 'true');
+  };
+  const btnOf = e => e.target.closest && e.target.closest('.info-tip');
+  // Keep an open tip attached to its icon while the page scrolls (also covers focus-triggered smooth scrolling) or resizes.
+  let raf = 0;
+  const follow = () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      document.querySelectorAll('.info-tip[aria-expanded="true"]').forEach(b => { const t = tipOf(b); if (t) place(b, t); });
+    });
+  };
+
+  document.addEventListener('mouseover', e => { const b = btnOf(e); if (b) show(b); });
+  document.addEventListener('mouseout', e => { const b = btnOf(e); if (b && !b.dataset.pinned && !b.contains(e.relatedTarget)) hide(b); });
+  document.addEventListener('focusin', e => { const b = btnOf(e); if (b) show(b); });
+  document.addEventListener('focusout', e => { const b = btnOf(e); if (b) hide(b); });
+  document.addEventListener('click', e => {
+    const b = btnOf(e);
+    if (!b) { hideAll(); return; }
+    if (b.dataset.pinned) { hide(b); return; }
+    show(b);
+    b.dataset.pinned = '1';
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') hideAll(); });
+  document.addEventListener('scroll', follow, true);
+  window.addEventListener('resize', follow);
+}
+
 function wireUi() {
   wireNav();
+  wireInfoTips();
   wireFilters();
   wireTradeLog();
   wireCardPick('disciplineCard', 'discPick', 'discipline', renderDiscipline);
