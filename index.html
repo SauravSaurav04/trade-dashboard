@@ -32,6 +32,7 @@
     <button type="button" id="filterToggle" class="btn ghost filter-toggle" aria-expanded="false" aria-controls="filterBar" aria-keyshortcuts="f" hidden>
       Filter <span id="filterCount" class="count-badge" hidden>0</span>
     </button>
+    <button type="button" id="rulesToggle" class="btn ghost" aria-expanded="false" aria-controls="rulesDrawer">Rules</button>
     <label class="btn" for="fileInput">Open<span class="hide-sm"> trades CSV</span></label>
     <input id="fileInput" type="file" accept=".csv,.md,.markdown,.txt" hidden>
   </div>
@@ -136,20 +137,183 @@
   </div>
 </aside>
 
+<!-- ============================ TRADING RULES DRAWER ============================ -->
+<div id="rulesBackdrop" class="drawer-backdrop"></div>
+<aside id="rulesDrawer" class="filter-drawer rules-drawer" role="dialog" aria-labelledby="rulesTitle">
+  <div class="drawer-head">
+    <h2 id="rulesTitle">Trading rules</h2>
+    <button type="button" id="rulesClose" class="icon-btn" aria-label="Close trading rules">&times;</button>
+  </div>
+  <p class="filter-summary">Your own limits. They drive the Daily Limits card, the Daily Discipline score and the behaviour insights.</p>
+  <form id="rulesForm" class="rules-form" novalidate>
+    <div class="filter-body">
+      <div class="f-group">
+        <label for="rMaxTrades" class="f-label">Max trades per day</label>
+        <input type="number" id="rMaxTrades" class="f-input" min="1" max="100" step="1" inputmode="numeric" aria-describedby="rMaxTradesMsg">
+        <span id="rMaxTradesMsg" class="f-msg rules-error" role="alert"></span>
+      </div>
+      <div class="f-group">
+        <label for="rMaxRisk" class="f-label">Max daily risk ($)</label>
+        <input type="number" id="rMaxRisk" class="f-input" min="0.01" step="0.01" inputmode="decimal" aria-describedby="rMaxRiskHint rMaxRiskMsg">
+        <span id="rMaxRiskHint" class="hint">The most you accept to lose in one trading day.</span>
+        <span id="rMaxRiskMsg" class="f-msg rules-error" role="alert"></span>
+      </div>
+      <div class="f-group">
+        <label for="rMaxLosses" class="f-label">Max consecutive losses</label>
+        <input type="number" id="rMaxLosses" class="f-input" min="1" max="20" step="1" inputmode="numeric" aria-describedby="rMaxLossesHint rMaxLossesMsg">
+        <span id="rMaxLossesHint" class="hint">Stop trading for the day after this many losses in a row.</span>
+        <span id="rMaxLossesMsg" class="f-msg rules-error" role="alert"></span>
+      </div>
+      <p id="rulesNote" class="f-msg" role="status"></p>
+    </div>
+    <div class="drawer-foot">
+      <button type="button" id="rulesReset" class="btn ghost">Reset to defaults</button>
+      <button type="submit" id="rulesSave" class="btn">Save</button>
+    </div>
+  </form>
+</aside>
+
 <div id="errorBanner" class="banner error" hidden></div>
 <div id="chartBanner" class="banner warn" hidden>
   Chart.js could not be loaded (the CDN needs an internet connection). Tables and statistics still work; charts are disabled.
 </div>
 
 <!-- Shown until a file is loaded -->
-<section id="emptyState" class="empty-state">
-  <h2>Load your trade history</h2>
-  <p>Click <strong>Open trades CSV</strong> or drop a broker export anywhere on this page.</p>
-  <p class="hint">Nothing is uploaded; the file is read in your browser.</p>
-  <p class="empty-actions">
-    <button type="button" id="sampleLoad" class="btn">Load sample data</button>
-    <button type="button" id="templateDownload" class="btn ghost">Download CSV template</button>
-  </p>
+<section id="emptyState" class="landing" aria-labelledby="landingTitle">
+
+  <!-- Hero -->
+  <div class="hero">
+    <div class="hero-copy">
+      <span class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Trading performance analytics</span>
+      <h2 id="landingTitle">Know your edge.<br><span class="grad">Trade with discipline.</span></h2>
+      <p class="lead">Turn your broker export into a complete performance review: equity curve, drawdown, risk-reward, behavioural insights and a daily discipline score, measured against your own trading rules.</p>
+      <div class="hero-cta">
+        <label class="btn btn-lg btn-cta" for="fileInput">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
+          Import trades CSV
+        </label>
+        <button type="button" id="sampleLoad" class="btn btn-lg ghost">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4l14 8-14 8z"/></svg>
+          Explore with sample data
+        </button>
+      </div>
+      <ul class="trust" aria-label="Privacy and access">
+        <li><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Your file never leaves your browser</li>
+        <li><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>No account or sign-up</li>
+        <li><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>Drop a CSV anywhere on this page</li>
+      </ul>
+    </div>
+
+    <!-- Decorative preview of the dashboard; the figures are illustrative, not real data -->
+    <figure class="preview" aria-hidden="true">
+      <div class="pv-bar"><span></span><span></span><span></span><em>Dashboard preview · illustrative data</em></div>
+      <div class="pv-kpis">
+        <div class="pv-kpi"><small>Net P&amp;L</small><strong class="pos">+$1,284.50</strong></div>
+        <div class="pv-kpi"><small>Win rate</small><strong>54.2%</strong></div>
+        <div class="pv-kpi"><small>Profit factor</small><strong>1.62</strong></div>
+        <div class="pv-kpi"><small>Max drawdown</small><strong class="neg">-$212.00</strong></div>
+      </div>
+      <div class="pv-chart">
+        <div class="pv-chart-head"><span>Equity curve</span><span class="pv-legend"><i></i>Net P&amp;L</span></div>
+        <svg viewBox="0 0 400 140" focusable="false">
+          <defs>
+            <linearGradient id="pvFill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#26a69a" stop-opacity="0.35"/>
+              <stop offset="1" stop-color="#26a69a" stop-opacity="0"/>
+            </linearGradient>
+          </defs>
+          <g class="pv-grid"><path d="M0 35H400M0 70H400M0 105H400"/></g>
+          <path class="pv-area" d="M0 112L30 102L60 109L90 82L120 90L150 64L180 72L210 47L240 60L270 34L300 42L330 24L360 30L400 14V140H0Z" fill="url(#pvFill)"/>
+          <path class="pv-line" pathLength="1" d="M0 112L30 102L60 109L90 82L120 90L150 64L180 72L210 47L240 60L270 34L300 42L330 24L360 30L400 14"/>
+        </svg>
+      </div>
+      <div class="pv-limits">
+        <div class="pv-limit"><div><small>Trades today</small><strong>3 / 5</strong></div><span class="pv-track"><span class="pv-fill amber" style="width:60%"></span></span></div>
+        <div class="pv-limit"><div><small>Daily risk used</small><strong>$18 / $50</strong></div><span class="pv-track"><span class="pv-fill green" style="width:36%"></span></span></div>
+      </div>
+    </figure>
+  </div>
+
+  <!-- Onboarding: three steps -->
+  <div class="onboard" aria-labelledby="onboardTitle">
+    <div class="onboard-head">
+      <h3 id="onboardTitle">Get started in three steps</h3>
+      <p class="progress-text">
+        <span class="when-default">Step 1 of 3 · set your rules</span>
+        <span class="when-saved">Rules saved · step 2 of 3 · import your trades</span>
+      </p>
+    </div>
+    <ol class="steps">
+      <li id="profileCard" class="step-card step-1" aria-label="Trading rules">
+        <span class="step-badge" aria-hidden="true"><b>1</b><svg class="ico" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
+        <h4>Set your trading rules</h4>
+        <p class="step-desc">Max trades per day, daily risk and consecutive losses. They power your Daily Limits card, discipline score and insights.</p>
+        <p id="profileSummary" class="rules-pill"></p>
+        <div class="step-actions">
+          <button type="button" id="profileSetup" class="btn">Set my trading rules</button>
+          <button type="button" id="profileDefaults" class="btn ghost">Use defaults</button>
+        </div>
+      </li>
+      <li class="step-card step-2">
+        <span class="step-badge" aria-hidden="true"><b>2</b></span>
+        <h4>Import your trades</h4>
+        <p class="step-desc">Use a broker export with one row per closed trade. Click <strong>Import trades CSV</strong> or drop the file anywhere on this page.</p>
+        <p class="step-note">Nothing is uploaded; the file is read in your browser.</p>
+        <div class="step-actions">
+          <label class="btn" for="fileInput">Import trades CSV</label>
+          <button type="button" id="templateDownload" class="btn ghost">Download CSV template</button>
+        </div>
+      </li>
+      <li class="step-card step-3">
+        <span class="step-badge" aria-hidden="true"><b>3</b></span>
+        <h4>Review your dashboard</h4>
+        <p class="step-desc">Explore KPIs, charts, the calendar, streaks, behavioural insights and your trade log, then filter to any slice of your history.</p>
+        <p class="step-note">No data yet? Try the sample data above.</p>
+      </li>
+    </ol>
+  </div>
+
+  <!-- Feature highlights -->
+  <div class="features" aria-labelledby="featuresTitle">
+    <h3 id="featuresTitle" class="landing-h">Everything you need to review like a professional</h3>
+    <div class="feature-grid">
+      <article class="feature">
+        <span class="feature-ico"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l5-5 4 4 8-9"/><path d="M15 7h5v5"/></svg></span>
+        <h4>Performance analytics</h4>
+        <p>Net P&amp;L, win rate, profit factor, expectancy in R, drawdown and recovery, with equity and P&amp;L curves.</p>
+      </article>
+      <article class="feature">
+        <span class="feature-ico"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.2 8-8 9-4.8-1-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5L16 9.5"/></svg></span>
+        <h4>Daily discipline</h4>
+        <p>A live plan for today plus a score for every trading day against your own limits.</p>
+      </article>
+      <article class="feature">
+        <span class="feature-ico"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0-3.5 10.9V16h7v-2.1A6 6 0 0 0 12 3z"/><path d="M9.5 20h5"/></svg></span>
+        <h4>Behavioural insights</h4>
+        <p>Spot overtrading, trading on after losses, quick re-entries and size creep, with actions to fix them.</p>
+      </article>
+      <article class="feature">
+        <span class="feature-ico"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg></span>
+        <h4>Calendar &amp; streaks</h4>
+        <p>See every trading day at a glance, drill into a day, and track win and loss streaks.</p>
+      </article>
+      <article class="feature">
+        <span class="feature-ico"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4-2v-4z"/></svg></span>
+        <h4>Filters &amp; trade log</h4>
+        <p>Slice by date, symbol, side, hour, setup or tag, then sort, search and export the trade log.</p>
+      </article>
+      <article class="feature">
+        <span class="feature-ico"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></span>
+        <h4>Private by design</h4>
+        <p>Everything is calculated in your browser. Your trades and rules stay on your device.</p>
+      </article>
+    </div>
+  </div>
+
+  <!-- CSV format guide -->
+  <details class="guide">
+    <summary><span class="guide-title">CSV format guide</span><span class="hint">Required and optional columns</span></summary>
+  <div class="guide-body table-wrap">
   <table class="tbl cols-table">
     <caption class="hint">Expected columns (one row per closed trade; headers are matched by name, in any order)</caption>
     <thead><tr><th scope="col">Column</th><th scope="col">Required</th><th scope="col">Example / meaning</th></tr></thead>
@@ -168,6 +332,8 @@
       <tr><td>Entry Reason, Exit Reason</td><td>No</td><td>Free text, e.g. "Rejected the 200 EMA on 30M" / "Hit the stop loss". Your own notes; not used in the statistics</td></tr>
     </tbody>
   </table>
+  </div>
+  </details>
 </section>
 
 <main id="dashboard" hidden>

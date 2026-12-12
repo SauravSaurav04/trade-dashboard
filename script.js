@@ -32,8 +32,6 @@ const SCALP_MAX_MIN = 6;
 // Same-symbol entry within this many minutes of a losing close counts as a re-entry.
 const REENTRY_WINDOW_MIN = 15;
 
-// Same limit the journal recommends ("Cap daily trades at 6").
-const OVERTRADE_THRESHOLD = 6;
 // A trade held at least this long is tagged "Long hold".
 const LONG_HOLD_MIN = 60;
 
@@ -69,6 +67,58 @@ const pct = (v, d = 1) => (isFinite(v) ? (v * 100).toFixed(d) + '%' : '—');
 const ratio = v => (v === Infinity ? '∞' : isFinite(v) ? v.toFixed(2) : '—');
 const signClass = v => (v > 0 ? 'pos' : v < 0 ? 'neg' : '');
 const plural = (n, word, many = word + 's') => `${n} ${n === 1 ? word : many}`;
+const countWord = n => ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'][n] || String(n);
+
+/* ==========================================================================
+   0b. TRADING RULES  -  the user's own limits (max trades per day, max daily risk, max consecutive losses)
+   Defaults apply until the user saves their own; the saved copy lives in localStorage.
+   Every function that needs a limit takes it as a `cfg` argument that defaults to TRADING_DEFAULTS.
+   ========================================================================== */
+
+const TRADING_DEFAULTS = Object.freeze({ maxTradesPerDay: 5, maxDailyRisk: 50, maxConsecutiveLosses: 3 });
+const TRADING_FIELDS = Object.freeze({
+  maxTradesPerDay: { min: 1, max: 100, integer: true },
+  maxDailyRisk: { min: 0.01, max: 10000000, integer: false },
+  maxConsecutiveLosses: { min: 1, max: 20, integer: true },
+});
+const STORE_SETTINGS = 'tj.settings', SETTINGS_VERSION = 1;
+
+/** A valid value for one rule, or null. Money is kept to whole cents. */
+function parseSetting(key, raw) {
+  const f = TRADING_FIELDS[key];
+  const s = String(raw == null ? '' : raw).trim();
+  const n = s === '' ? NaN : Number(s);
+  if (!f || !Number.isFinite(n) || n < f.min || n > f.max || (f.integer && !Number.isInteger(n))) return null;
+  return f.integer ? n : Math.round(n * 100) / 100;
+}
+
+/** Every rule, falling back per field to its default when missing or invalid (corrupt or hand-edited storage). */
+function sanitizeSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const out = {};
+  Object.keys(TRADING_DEFAULTS).forEach(k => { const v = parseSetting(k, src[k]); out[k] = v === null ? TRADING_DEFAULTS[k] : v; });
+  return out;
+}
+
+const rulesSummary = s => `Max ${plural(s.maxTradesPerDay, 'trade')} per day · ${money(s.maxDailyRisk)} daily risk · stop after ${plural(s.maxConsecutiveLosses, 'straight loss', 'straight losses')}`;
+
+/** Saved rules; `saved` is false on a first visit (or unreadable/old storage), when the defaults are used. */
+function loadSettings() {
+  let raw = null;
+  try { raw = JSON.parse(storeGet(STORE_SETTINGS)); } catch (err) { raw = null; }
+  const ok = !!raw && typeof raw === 'object' && raw.version === SETTINGS_VERSION && !!raw.rules && typeof raw.rules === 'object';
+  return { settings: sanitizeSettings(ok ? raw.rules : null), saved: ok };
+}
+
+/** Returns false when the browser would not keep it (file:// in some browsers, private mode). */
+function saveSettings(settings) {
+  const json = JSON.stringify({ version: SETTINGS_VERSION, rules: settings });
+  storeSet(STORE_SETTINGS, json);
+  return storeGet(STORE_SETTINGS) === json;
+}
+
+let tradingSettings = { ...TRADING_DEFAULTS };
+let settingsSaved = false;
 
 /* ==========================================================================
    1. PARSING  -  markdown  ->  structured journal object
@@ -720,7 +770,7 @@ function reconcile(journal, a) {
    (what happened) and optionally a recommendation (what to do about it).
    ========================================================================== */
 
-function buildInsights(a) {
+function buildInsights(a, cfg = TRADING_DEFAULTS) {
   const insights = [];
   const recs = [];
   const o = a.overall;
@@ -754,17 +804,18 @@ function buildInsights(a) {
     insight('info', 'Post-loss behaviour', `Win rate after a loss is ${pct(s.pWinAfterLoss, 0)} (n=${s.nAfterLoss}) vs ${pct(s.pWinAfterWin, 0)} after a win (n=${s.nAfterWin}).`);
   }
 
-  // Rule 4 - trading on after 3 consecutive losses (no circuit breaker)
-  // Losses taken as the 4th, 5th, ... trade of a losing streak are the ones a stop-rule would have avoided.
+  // Rule 4 - trading on after the user's max consecutive losses (no circuit breaker)
+  // Losses taken beyond that run length are the ones a stop-rule would have avoided.
+  const maxLosses = cfg.maxConsecutiveLosses, lossWord = countWord(maxLosses);
   let run = 0;
-  const beyondThree = a.trades.filter(t => {
+  const beyondLimit = a.trades.filter(t => {
     run = t.pnl < 0 ? run + 1 : 0;
-    return t.pnl < 0 && run > 3;
+    return t.pnl < 0 && run > maxLosses;
   });
-  if (beyondThree.length) {
-    const lost = sum(beyondThree.map(t => t.pnl));
-    insight('bad', 'No circuit breaker after 3 losses', `${plural(beyondThree.length, 'loss', 'losses')} were taken after three straight losses, costing ${money(lost)}. Longest losing streak: ${s.maxLoss.length} trades (${money(s.maxLoss.pnl)}).`);
-    rec('High', 'Hard stop after 3 consecutive losses', 'End the session after three losses in a row and never add size to recover.', `Trades #${beyondThree.map(t => t.id).join(', #')} extended losing streaks for ${money(lost)}.`);
+  if (beyondLimit.length) {
+    const lost = sum(beyondLimit.map(t => t.pnl));
+    insight('bad', `No circuit breaker after ${maxLosses} ${maxLosses === 1 ? 'loss' : 'losses'}`, `${plural(beyondLimit.length, 'loss', 'losses')} were taken after ${lossWord} straight ${maxLosses === 1 ? 'loss' : 'losses'}, costing ${money(lost)}. Longest losing streak: ${s.maxLoss.length} trades (${money(s.maxLoss.pnl)}).`);
+    rec('High', `Hard stop after ${maxLosses} consecutive ${maxLosses === 1 ? 'loss' : 'losses'}`, `End the session after ${lossWord} ${maxLosses === 1 ? 'loss' : 'losses in a row'} and never add size to recover.`, `Trades #${beyondLimit.map(t => t.id).join(', #')} extended losing streaks for ${money(lost)}.`);
   }
 
   // Rule 5 - quick re-entries after a loss (revenge trading)
@@ -798,12 +849,13 @@ function buildInsights(a) {
   }
 
   // Rule 8 - overtrading
-  const busy = a.days.filter(d => d.n > OVERTRADE_THRESHOLD);
+  const maxTrades = cfg.maxTradesPerDay;
+  const busy = a.days.filter(d => d.n > maxTrades);
   if (busy.length) {
     const b = summarize(busy.flatMap(d => d.trades));
-    const calm = summarize(a.days.filter(d => d.n <= OVERTRADE_THRESHOLD).flatMap(d => d.trades));
-    insight(b.net < 0 ? 'bad' : 'warn', 'Overtrading days', `${plural(busy.length, 'day')} had more than ${OVERTRADE_THRESHOLD} trades: ${b.n} trades, ${money(b.net)}, ${pct(b.winRate, 0)} win rate. Other days: ${money(calm.avg)} per trade.`);
-    if (b.net < 0) rec('High', `Cap daily trades at ${OVERTRADE_THRESHOLD}`, 'Set a hard daily trade limit and stop when it is reached.', `High-activity days (${busy.map(d => d.label).join(', ')}) lost ${money(b.net)}.`);
+    const calm = summarize(a.days.filter(d => d.n <= maxTrades).flatMap(d => d.trades));
+    insight(b.net < 0 ? 'bad' : 'warn', 'Overtrading days', `${plural(busy.length, 'day')} had more than ${maxTrades} trades: ${b.n} trades, ${money(b.net)}, ${pct(b.winRate, 0)} win rate. Other days: ${money(calm.avg)} per trade.`);
+    if (b.net < 0) rec('High', `Cap daily trades at ${maxTrades}`, 'Set a hard daily trade limit and stop when it is reached.', `High-activity days (${busy.map(d => d.label).join(', ')}) lost ${money(b.net)}.`);
   }
 
   // Rule 9 - time of day (uses journal Section 8, post-midnight window 00:00-05:59)
@@ -1111,8 +1163,7 @@ function renderOutcomeCard(a) {
    Every rule is worth one point; the day's score is earned points / number of rules.
    -------------------------------------------------------------------------- */
 
-/** Thresholds, hardcoded for now. Rules read them from here so they can later come from user settings. */
-const DAILY_DISCIPLINE_CONFIG = Object.freeze({ maxTradesPerDay: 5, maxDailyRisk: 50, maxConsecutiveLosses: 3 });
+/** The three limits (cfg) come from the user's trading rules; see TRADING_DEFAULTS. */
 
 /** Daily risk = the day's net loss (net P&L below zero, else 0), matching the Calendar and Trade Log. Swap this to change the definition. */
 const dailyRiskOf = trades => Math.max(0, -cents(sum(trades.map(t => t.pnl))));
@@ -1168,7 +1219,7 @@ const dailyTier = ratio => (ratio >= 0.8 ? { label: 'Excellent', level: 'green' 
 const dailyPct = ratio => `${+(ratio * 100).toFixed(2)}%`; // 66.67%, 100%, 0%
 
 /** Score one trading day (a group from analyze().days). */
-function scoreTradingDay(day, cfg = DAILY_DISCIPLINE_CONFIG) {
+function scoreTradingDay(day, cfg = TRADING_DEFAULTS) {
   const rules = DAILY_RULES.map(r => ({ key: r.key, label: r.label, limit: r.limit(cfg), ...r.evaluate(day.trades, cfg) }));
   const earned = rules.filter(r => r.pass).length;
   const ratio = earned / rules.length;
@@ -1176,7 +1227,7 @@ function scoreTradingDay(day, cfg = DAILY_DISCIPLINE_CONFIG) {
 }
 
 /** Score every trading day and roll the results up: total points, plus how often each rule was kept. */
-function dailyDisciplineSummary(days, cfg = DAILY_DISCIPLINE_CONFIG) {
+function dailyDisciplineSummary(days, cfg = TRADING_DEFAULTS) {
   if (!days.length) return null;
   const scored = days.map(d => scoreTradingDay(d, cfg));
   const earned = sum(scored.map(d => d.earned)), total = sum(scored.map(d => d.total));
@@ -1191,7 +1242,7 @@ const dayTierText = x => `${dayTitle(x.date)}: ${dailyPct(x.ratio)} (${x.earned}
 
 function renderDailyDiscipline(a) {
   const el = $('dailyDisciplineCard');
-  const d = dailyDisciplineSummary(a.days);
+  const d = dailyDisciplineSummary(a.days, tradingSettings);
   el.hidden = !d;
   if (!d) { el.innerHTML = ''; return; }
   const items = d.days.map(x => ({ key: x.key, day: x, text: `${dayTitle(x.date)} · ${dailyPct(x.ratio)}`, level: x.tier.level, tip: dayTierText(x) }));
@@ -1293,7 +1344,7 @@ function currentTradingDayKey(nowMs = Date.now(), search = typeof location !== '
 }
 
 /** Limits left for one trading day, from the full (unfiltered) trade list. Pure; no DOM. */
-function dailyLimitsStatus(allTrades, dayKey, cfg = DAILY_DISCIPLINE_CONFIG) {
+function dailyLimitsStatus(allTrades, dayKey, cfg = TRADING_DEFAULTS) {
   const th = DAILY_LIMITS_THRESHOLDS;
   const today = allTrades.filter(t => t.dateKey === dayKey);
   const pnls = today.map(t => (Number.isFinite(t.pnl) ? t.pnl : 0));
@@ -1345,7 +1396,7 @@ const DAILY_LIMIT_BADGES = {
 function renderDailyLimits() {
   const el = $('dailyLimitsCard');
   if (!fullJournal) { el.hidden = true; el.innerHTML = ''; return; }
-  const s = dailyLimitsStatus(fullJournal.trades, currentTradingDayKey());
+  const s = dailyLimitsStatus(fullJournal.trades, currentTradingDayKey(), tradingSettings);
   const day = new Date(`${s.dayKey}T00:00:00Z`);
   const dayText = `${WEEKDAYS[weekdayIndex(day)]} ${dayLabel(day)}`;
   const caption = `Trading day: ${dayText} · Max ${plural(s.maxTrades, 'trade')} · ${money(s.riskBudget)} risk budget`;
@@ -1660,7 +1711,7 @@ function setPanel(id, visible, span) {
 }
 
 function renderInsights(a, journal) {
-  const { insights, recs } = buildInsights(a);
+  const { insights, recs } = buildInsights(a, tradingSettings);
   $('insightGrid').innerHTML = insights.length ? insights.map(i => cardHtml(i, false)).join('') : '<p class="muted">No notable behavioural patterns detected.</p>';
   $('recGrid').innerHTML = recs.length ? recs.map(r => cardHtml(r, true)).join('') : '<p class="muted">No recommendations triggered.</p>';
   $('tagTable').innerHTML = groupTable(a.byTag, 'Behaviour tag');
@@ -2501,7 +2552,7 @@ function wireFilters() {
   document.addEventListener('keydown', e => {
     if (!isDrawerOpen()) {
       const typing = e.target.closest && e.target.closest('input, textarea, select, [contenteditable]');
-      if (e.key === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey && !typing && !$('filterToggle').hidden) {
+      if (e.key === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey && !typing && !$('filterToggle').hidden && !isRulesOpen()) {
         e.preventDefault();
         setDrawerOpen(true);
       }
@@ -3395,10 +3446,97 @@ function wireInfoTips() {
   window.addEventListener('resize', follow);
 }
 
+/* ==========================================================================
+   Trading rules UI - landing card, "Rules" button and the rules drawer
+   ========================================================================== */
+
+const RULE_INPUTS = [['maxTradesPerDay', 'rMaxTrades', 'rMaxTradesMsg'], ['maxDailyRisk', 'rMaxRisk', 'rMaxRiskMsg'], ['maxConsecutiveLosses', 'rMaxLosses', 'rMaxLossesMsg']];
+const RULE_ERRORS = {
+  maxTradesPerDay: 'Enter a whole number from 1 to 100.',
+  maxDailyRisk: 'Enter an amount above $0 (up to $10,000,000).',
+  maxConsecutiveLosses: 'Enter a whole number from 1 to 20.',
+};
+let rulesOpener = null;
+
+const isRulesOpen = () => $('rulesDrawer').classList.contains('open');
+
+/** Landing card and header button: the active rules, and whether the user has chosen them yet. */
+function renderRulesSummary() {
+  const text = rulesSummary(tradingSettings);
+  $('profileSummary').textContent = settingsSaved ? `Your trading rules: ${text}` : `Default trading rules: ${text}`;
+  $('profileSetup').textContent = settingsSaved ? 'Edit trading rules' : 'Set my trading rules';
+  $('profileSetup').classList.toggle('ghost', settingsSaved);
+  $('profileDefaults').hidden = settingsSaved;
+  $('rulesToggle').title = text;
+}
+
+function fillRulesForm(values) {
+  RULE_INPUTS.forEach(([key, inputId, msgId]) => { $(inputId).value = values[key]; $(inputId).removeAttribute('aria-invalid'); $(msgId).textContent = ''; });
+  $('rulesNote').textContent = '';
+}
+
+function setRulesOpen(open) {
+  if (open) { rulesOpener = document.activeElement; fillRulesForm(tradingSettings); }
+  $('rulesDrawer').classList.toggle('open', open);
+  $('rulesBackdrop').classList.toggle('open', open);
+  $('rulesToggle').setAttribute('aria-expanded', String(open));
+  if (open) $('rMaxTrades').focus();
+  else (rulesOpener && rulesOpener.isConnected && !rulesOpener.hidden ? rulesOpener : $('rulesToggle')).focus();
+}
+
+/** Apply new rules everywhere: the Daily Limits card, the Daily Discipline card and the insights. */
+function applyRules(settings, saved) {
+  tradingSettings = settings;
+  settingsSaved = saved;
+  renderRulesSummary();
+  if (fullJournal) { renderDailyLimits(); refresh(); }
+}
+
+function submitRules(e) {
+  e.preventDefault();
+  const values = {};
+  let firstBad = null;
+  RULE_INPUTS.forEach(([key, inputId, msgId]) => {
+    const v = parseSetting(key, $(inputId).value);
+    values[key] = v;
+    $(msgId).textContent = v === null ? RULE_ERRORS[key] : '';
+    if (v === null) { $(inputId).setAttribute('aria-invalid', 'true'); firstBad = firstBad || $(inputId); } else $(inputId).removeAttribute('aria-invalid');
+  });
+  if (firstBad) { firstBad.focus(); return; }
+  const kept = saveSettings(values);
+  applyRules(values, kept);
+  if (kept) { setRulesOpen(false); return; }
+  settingsSaved = true; // chosen by the user, even though this browser will not remember it
+  renderRulesSummary();
+  $('rulesNote').textContent = 'Applied, but this browser could not save them: they will reset when you reload.';
+}
+
+function wireRules() {
+  $('rulesToggle').addEventListener('click', () => setRulesOpen(!isRulesOpen()));
+  $('profileSetup').addEventListener('click', () => setRulesOpen(true));
+  $('profileDefaults').addEventListener('click', () => {
+    saveSettings({ ...TRADING_DEFAULTS });
+    applyRules({ ...TRADING_DEFAULTS }, true);
+  });
+  ['rulesClose', 'rulesBackdrop'].forEach(id => $(id).addEventListener('click', () => setRulesOpen(false)));
+  $('rulesForm').addEventListener('submit', submitRules);
+  $('rulesReset').addEventListener('click', () => { fillRulesForm(TRADING_DEFAULTS); $('rMaxTrades').focus(); });
+  document.addEventListener('keydown', e => {
+    if (!isRulesOpen()) return;
+    if (e.key === 'Escape') { setRulesOpen(false); return; }
+    if (e.key !== 'Tab') return;
+    const items = [...$('rulesDrawer').querySelectorAll('button, input')].filter(el => !el.disabled && el.offsetParent !== null);
+    const first = items[0], last = items[items.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+}
+
 function wireUi() {
   wireNav();
   wireInfoTips();
   wireFilters();
+  wireRules();
   wireTradeLog();
   wireCardPick('disciplineCard', 'discPick', 'discipline', renderDiscipline);
   wireCardPick('outcomeCard', 'ocPick', 'outcome', renderOutcomeCard);
@@ -3429,8 +3567,12 @@ function wireUi() {
 }
 
 async function boot() {
+  const loaded = loadSettings();
+  tradingSettings = loaded.settings;
+  settingsSaved = loaded.saved;
   readThemeColors();
   wireUi();
+  renderRulesSummary();
   const params = new URLSearchParams(location.search);
   urlFiltersPending = FILTER_URL_KEYS.some(k => params.has(k));
   // Over http, a same-origin file can be opened directly with index.html?file=name.csv
@@ -3451,5 +3593,5 @@ if (typeof document !== 'undefined') {
   document.addEventListener('DOMContentLoaded', boot);
 }
 if (typeof module !== 'undefined') {
-  module.exports = { parseJournal, parseTradesCsv, analyze, reconcile, buildInsights, parseMoney, formatDayMetrics, applyFilters, defaultFilters, TRADE_COLUMNS, pickColumns, matchTrades, sortTrades, tradeLogRows, pageWindow, tradeRowHtml, tradeFooterHtml, buildCsv, currentTradingDayKey, tradingDayOf, dailyLimitsStatus, dailyLimitsMessage };
+  module.exports = { parseJournal, parseTradesCsv, analyze, reconcile, buildInsights, parseMoney, formatDayMetrics, applyFilters, defaultFilters, TRADE_COLUMNS, pickColumns, matchTrades, sortTrades, tradeLogRows, pageWindow, tradeRowHtml, tradeFooterHtml, buildCsv, currentTradingDayKey, tradingDayOf, dailyLimitsStatus, dailyLimitsMessage, TRADING_DEFAULTS, parseSetting, sanitizeSettings, rulesSummary, dailyDisciplineSummary };
 }
