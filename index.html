@@ -326,6 +326,7 @@
       <tr><td>Qty</td><td>Yes</td><td>0.5</td></tr>
       <tr><td>Fee, Swap Fees</td><td>No</td><td>15 / -5.5</td></tr>
       <tr><td>Net P&amp;L</td><td>Yes</td><td>234.5 (after fee and swap)</td></tr>
+      <tr><td>Risk</td><td>No</td><td>100 (amount risked on the trade, above 0; shown in the Trade Log and used for its Avg R:R as Net P&amp;L ÷ Risk)</td></tr>
       <tr><td>Entry Chart Video Link, Exit Chart Video Link</td><td>No</td><td>https://drive.google.com/file/d/… (http or https link to your entry / exit recording; shown as a link in the Trade Log)</td></tr>
       <tr><td>Outcome</td><td>No</td><td>1 = the trade followed your strategy (take it again), 0 = it did not</td></tr>
       <tr><td>Entry Setup Score, Risk Management Score, Stop Loss Discipline Score, Exit Management Score, Emotion Control Score</td><td>No</td><td>Whole number from 1 to 5 for each. The total out of 25 is shown when all five are filled in; the Trade Log footer shows the average total as a percentage of 25</td></tr>
@@ -619,6 +620,34 @@
 </main>
 
 <footer class="footer"></footer>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<!-- ============================ TRADE DETAILS MODAL (filled by script.js) ============================ -->
+<div id="tradeModal" class="trade-modal" hidden>
+  <div id="tmBackdrop" class="drawer-backdrop open"></div>
+  <div id="tmDialog" class="tm-dialog" role="dialog" aria-modal="true" aria-labelledby="tmTitle" tabindex="-1">
+    <form id="tmForm" class="tm-form" novalidate>
+      <header class="tm-head">
+        <h2 id="tmTitle" class="tm-title"></h2>
+        <span id="tmEdited" class="tm-badge" hidden>Edited</span>
+        <button type="button" id="tmClose" class="icon-btn" aria-label="Close trade details">&times;</button>
+      </header>
+      <div id="tmBody" class="tm-body"></div>
+      <footer class="tm-foot">
+        <div id="tmConfirm" class="tm-confirm" role="alert" hidden>
+          <span id="tmConfirmText"></span>
+          <button type="button" id="tmConfirmNo" class="btn ghost"></button>
+          <button type="button" id="tmConfirmYes" class="btn"></button>
+        </div>
+        <button type="button" id="tmReset" class="btn ghost tm-reset" hidden>Reset to original</button>
+        <button type="button" id="tmCancel" class="btn ghost">Close</button>
+        <button type="button" id="tmEdit" class="btn">Edit</button>
+        <button type="submit" id="tmSave" class="btn" hidden disabled>Save</button>
+      </footer>
+    </form>
+  </div>
+</div>
 
 <div id="dropOverlay" class="drop-overlay" hidden>Drop trades CSV to analyse</div>
 

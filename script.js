@@ -373,6 +373,93 @@ function previousClosed(byClose, t) {
   return null;
 }
 
+// Field parsers shared by the CSV importer and the trade edit form.
+const cleanUrl = v => {
+  const s = String(v == null ? '' : v).trim();
+  try { return /^https?:$/.test(new URL(s).protocol) ? s : ''; } catch (err) { return ''; }
+};
+// Outcome: 1 = meets the strategy (take again), 0 = does not; anything else is unknown.
+const parseOutcome = v => { const o = String(v == null ? '' : v).trim(); return o === '1' ? 1 : o === '0' ? 0 : null; };
+// Score: integer 1-5, anything else is unknown.
+const parseScore = v => { const s = String(v == null ? '' : v).trim(); if (!/^\d+$/.test(s)) return null; const n = parseInt(s, 10); return n >= 1 && n <= 5 ? n : null; };
+// Trade No: positive whole number, an optional leading "#" is ignored; anything else is unknown.
+const parseTradeNo = v => { const s = String(v == null ? '' : v).replace(/^\s*#\s*/, '').trim(); if (!/^\d+$/.test(s)) return null; const n = parseInt(s, 10); return n > 0 && Number.isSafeInteger(n) ? n : null; };
+// Risk: positive amount at risk on the trade; empty, invalid, zero or negative is unknown.
+const parseRisk = v => { const n = parseFloat(String(v == null ? '' : v).replace(/[$,\s]/g, '')); return Number.isFinite(n) && n > 0 ? n : null; };
+// Reason text, kept as written; drops the apostrophe csvCell adds to text starting with = + - @ so an export re-imports unchanged.
+const parseReason = v => String(v == null ? '' : v).trim().replace(/^'(?=[=+\-@])/, '');
+
+/** Trading day (02:30 cut-off) of the opening time: date, dateKey and weekday. */
+function setTradingDay(t) {
+  const date = tradingDayOf(t.openMs);
+  t.date = date; t.dateKey = dateKey(date); t.weekday = weekdayIndex(date);
+  return t;
+}
+
+/**
+ * Number and order the trades, then derive balance, hold time, behaviour tags, notes and setup from the timestamps.
+ * Mutates and returns `trades`. Trade format: "Trade No" is required, a unique positive whole number per trade, and is
+ * the trade's id and order; the trading day and total score are re-derived too, so an edited trade can be finalized again.
+ */
+function finalizeTrades(trades, isTradeFormat) {
+  // 3. Number and order the trades; balance is the running all-in total.
+  if (isTradeFormat) {
+    const rowsOf = list => `row${list.length === 1 ? '' : 's'} ${list.slice(0, 5).join(', ')}${list.length > 5 ? ', …' : ''}`;
+    const invalid = trades.filter(t => !t.tradeNo).map(t => t.row);
+    if (invalid.length) throw new Error(`Trade No must be a positive whole number on every trade (check ${rowsOf(invalid)}).`);
+    const seen = new Set(), dupes = [];
+    trades.forEach(t => { if (seen.has(t.tradeNo)) dupes.push(t.tradeNo); seen.add(t.tradeNo); });
+    if (dupes.length) throw new Error(`Trade No must be unique; duplicated: ${[...new Set(dupes)].slice(0, 5).map(n => '#' + n).join(', ')}.`);
+    trades.forEach(t => { t.id = t.tradeNo; setTradingDay(t); t.score = calculateTotalScore(t); });
+    trades.sort((a, b) => a.id - b.id);
+    trades.forEach((t, i) => { t.seq = i + 1; });
+  } else {
+    trades.sort((a, b) => a.dateKey.localeCompare(b.dateKey) || a.closeMs - b.closeMs);
+    trades.forEach((t, i) => { t.seq = t.id = i + 1; });
+  }
+  let balance = 0;
+  trades.forEach(t => { balance = cents(balance + t.pnl); t.balance = balance; });
+
+  // 4. Behaviour tags and notes from the timestamps.
+  const closedBySymbol = new Map();
+  trades.forEach(t => { if (!closedBySymbol.has(t.symbol)) closedBySymbol.set(t.symbol, []); closedBySymbol.get(t.symbol).push(t); });
+  closedBySymbol.forEach(list => list.sort((a, b) => a.closeMs - b.closeMs)); // stable: ties keep trade order
+  trades.forEach(t => {
+    t.holdMin = (t.closeMs - t.openMs) / 60000;
+    // Latest same-symbol trade that had already closed when this one opened.
+    const prev = previousClosed(closedBySymbol.get(t.symbol), t);
+    const gap = prev ? (t.openMs - prev.closeMs) / 60000 : null;
+    const reentry = !!prev && prev.pnl < 0 && gap <= REENTRY_WINDOW_MIN;
+    t.reentryGapMin = reentry ? gap : null;
+    t.tags = {
+      scalp: t.holdMin <= SCALP_MAX_MIN,
+      reentry,
+      sizeUp: reentry && t.qty > prev.qty,
+      rollover: isoDay(t.openMs) !== t.dateKey || isoDay(t.closeMs) !== isoDay(t.openMs),
+      longHold: t.holdMin >= LONG_HOLD_MIN,
+    };
+    const notes = [];
+    if (t.tags.scalp) notes.push(`Scalp (${t.holdMin.toFixed(1)} min hold)`);
+    if (reentry) notes.push(`Re-entry ${gap.toFixed(1)} min after Trade #${prev.id} loss`);
+    if (t.tags.sizeUp) notes.push(`size up ${prev.qty} → ${t.qty}`);
+    if (t.tags.rollover) notes.push(`Rollover (opened ${stampLabel(t.openMs)}, closed ${stampLabel(t.closeMs)})`);
+    if (t.tags.longHold) notes.push(`Held ${t.holdMin.toFixed(1)} min`);
+    t.notes = notes.join('; ');
+    t.setup = classifySetup(t.tags);
+  });
+  return trades;
+}
+
+const fullDay = d => `${dayLabel(d)} ${d.getUTCFullYear()}`;
+/** "05 Oct 2026 – 12 Oct 2026" for the trades' first and last trading day. */
+const periodOf = trades => (trades.length
+  ? `${fullDay(trades.reduce((m, t) => (t.dateKey < m.dateKey ? t : m)).date)} – ${fullDay(trades.reduce((m, t) => (t.dateKey > m.dateKey ? t : m)).date)}`
+  : '');
+const costHeadline = trades => ({
+  'Total commission paid': money(cents(sum(trades.map(t => t.commission)))),
+  'Total swap paid': money(cents(sum(trades.map(t => t.swap)))),
+});
+
 /**
  * Parse a broker export (one row per execution) into the same journal object parseJournal returns.
  *   - rows sharing a Position ID are the legs of one round-turn trade (paired by symbol and time if the IDs are unusable)
@@ -384,23 +471,13 @@ function previousClosed(byClose, t) {
  * A position with no closing leg is still open and is left out.
  */
 function parseTradesCsv(text) {
-  const cleanUrl = v => {
-    const s = String(v == null ? '' : v).trim();
-    try { return /^https?:$/.test(new URL(s).protocol) ? s : ''; } catch (err) { return ''; }
-  };
-  // Outcome: 1 = meets the strategy (take again), 0 = does not; anything else is unknown.
-  const parseOutcome = v => { const o = String(v == null ? '' : v).trim(); return o === '1' ? 1 : o === '0' ? 0 : null; };
-  // Score: integer 1-5, anything else is unknown.
-  const parseScore = v => { const s = String(v == null ? '' : v).trim(); if (!/^\d+$/.test(s)) return null; const n = parseInt(s, 10); return n >= 1 && n <= 5 ? n : null; };
-  // Trade No: positive whole number, an optional leading "#" is ignored; anything else is unknown.
-  const parseTradeNo = v => { const s = String(v == null ? '' : v).replace(/^\s*#\s*/, '').trim(); if (!/^\d+$/.test(s)) return null; const n = parseInt(s, 10); return n > 0 && Number.isSafeInteger(n) ? n : null; };
   const lines = text.split(/\r?\n/).filter(l => l.trim());
   const head = splitCsvLine((lines.shift() || '').replace(/^\uFEFF/, '')).map(h => h.trim().toLowerCase());
   const col = name => head.indexOf(name);
   // New format: one row per closed trade (Open Date, Close Date, Entry/Exit Price, Fee, Swap Fees, Net P&L).
   const isTradeFormat = head.includes('open date') && head.includes('close date') && head.includes('net p&l');
   const idx = isTradeFormat
-    ? { tradeNo: Math.max(...['trade no', 'trade #', 'trade id', 'tradeno'].map(col)), sym: col('symbol'), side: col('side'), qty: col('qty'), open: col('open date'), close: col('close date'), entry: col('entry price'), exit: col('exit price'), fee: col('fee'), swap: col('swap fees'), net: col('net p&l'), entryVideo: col('entry chart video link'), exitVideo: col('exit chart video link'), outcome: col('outcome'), setup: col('entry setup score'), risk: col('risk management score'), stopLoss: col('stop loss discipline score'), exit2: col('exit management score'), emotion: col('emotion control score') }
+    ? { tradeNo: Math.max(...['trade no', 'trade #', 'trade id', 'tradeno'].map(col)), sym: col('symbol'), side: col('side'), qty: col('qty'), open: col('open date'), close: col('close date'), entry: col('entry price'), exit: col('exit price'), fee: col('fee'), swap: col('swap fees'), net: col('net p&l'), riskAmt: col('risk'), entryVideo: col('entry chart video link'), exitVideo: col('exit chart video link'), outcome: col('outcome'), setup: col('entry setup score'), risk: col('risk management score'), stopLoss: col('stop loss discipline score'),     exit2: col('exit management score'), emotion: col('emotion control score'), entryReason: col('entry reason'), exitReason: col('exit reason') }
     : { sym: col('symbol'), side: col('side'), qty: col('qty'), profit: col('profit'), swap: col('swap'), time: col('date/time'), comm: col('commission'), pos: col('position id') };
   const required = isTradeFormat ? [idx.sym, idx.side, idx.qty, idx.open, idx.close, idx.net] : [idx.sym, idx.side, idx.qty, idx.profit, idx.time, idx.pos];
   if (required.some(i => i < 0)) {
@@ -427,8 +504,10 @@ function parseTradesCsv(text) {
           entryPrice: num(c, idx.entry), exitPrice: num(c, idx.exit),
           commission: -Math.abs(num(c, idx.fee)), // Fee is a positive cost; stored negative like the legacy Commission
           swap: num(c, idx.swap), pnl: cents(num(c, idx.net)), // Net P&L already includes fee and swap
+          risk: idx.riskAmt >= 0 ? parseRisk(c[idx.riskAmt]) : null,
           entryVideo: cleanUrl(idx.entryVideo >= 0 ? c[idx.entryVideo] : ''), exitVideo: cleanUrl(idx.exitVideo >= 0 ? c[idx.exitVideo] : ''),
           outcome: parseOutcome(idx.outcome >= 0 ? c[idx.outcome] : ''),
+          entryReason: parseReason(idx.entryReason >= 0 ? c[idx.entryReason] : ''), exitReason: parseReason(idx.exitReason >= 0 ? c[idx.exitReason] : ''),
         });
       }
       return;
@@ -468,66 +547,15 @@ function parseTradesCsv(text) {
     });
   });
 
-  directTrades.forEach(t => {
-    const date = tradingDayOf(t.openMs);
-    trades.push({ ...t, date, dateKey: dateKey(date), weekday: weekdayIndex(date) });
-  });
+  directTrades.forEach(t => trades.push(setTradingDay({ ...t })));
 
-  // 3. Number and order the trades; balance is the running all-in total.
-  //    Trade format: "Trade No" is required, a unique positive whole number per trade, and is the trade's id and order.
-  if (isTradeFormat) {
-    const rowsOf = list => `row${list.length === 1 ? '' : 's'} ${list.slice(0, 5).join(', ')}${list.length > 5 ? ', …' : ''}`;
-    const invalid = trades.filter(t => !t.tradeNo).map(t => t.row);
-    if (invalid.length) throw new Error(`Trade No must be a positive whole number on every trade (check ${rowsOf(invalid)}).`);
-    const seen = new Set(), dupes = [];
-    trades.forEach(t => { if (seen.has(t.tradeNo)) dupes.push(t.tradeNo); seen.add(t.tradeNo); });
-    if (dupes.length) throw new Error(`Trade No must be unique; duplicated: ${[...new Set(dupes)].slice(0, 5).map(n => '#' + n).join(', ')}.`);
-    trades.forEach(t => { t.id = t.tradeNo; });
-    trades.sort((a, b) => a.id - b.id);
-    trades.forEach((t, i) => { t.seq = i + 1; });
-  } else {
-    trades.sort((a, b) => a.dateKey.localeCompare(b.dateKey) || a.closeMs - b.closeMs);
-    trades.forEach((t, i) => { t.seq = t.id = i + 1; });
-  }
-  let balance = 0;
-  trades.forEach(t => { balance = cents(balance + t.pnl); t.balance = balance; });
+  // 3-4. Number and order the trades, then derive balance, tags and notes.
+  finalizeTrades(trades, isTradeFormat);
 
-  // 4. Behaviour tags and notes from the timestamps.
-  const closedBySymbol = new Map();
-  trades.forEach(t => { if (!closedBySymbol.has(t.symbol)) closedBySymbol.set(t.symbol, []); closedBySymbol.get(t.symbol).push(t); });
-  closedBySymbol.forEach(list => list.sort((a, b) => a.closeMs - b.closeMs)); // stable: ties keep trade order
-  trades.forEach(t => {
-    t.holdMin = (t.closeMs - t.openMs) / 60000;
-    // Latest same-symbol trade that had already closed when this one opened.
-    const prev = previousClosed(closedBySymbol.get(t.symbol), t);
-    const gap = prev ? (t.openMs - prev.closeMs) / 60000 : null;
-    const reentry = !!prev && prev.pnl < 0 && gap <= REENTRY_WINDOW_MIN;
-    t.reentryGapMin = reentry ? gap : null;
-    t.tags = {
-      scalp: t.holdMin <= SCALP_MAX_MIN,
-      reentry,
-      sizeUp: reentry && t.qty > prev.qty,
-      rollover: isoDay(t.openMs) !== t.dateKey || isoDay(t.closeMs) !== isoDay(t.openMs),
-      longHold: t.holdMin >= LONG_HOLD_MIN,
-    };
-    const notes = [];
-    if (t.tags.scalp) notes.push(`Scalp (${t.holdMin.toFixed(1)} min hold)`);
-    if (reentry) notes.push(`Re-entry ${gap.toFixed(1)} min after Trade #${prev.id} loss`);
-    if (t.tags.sizeUp) notes.push(`size up ${prev.qty} → ${t.qty}`);
-    if (t.tags.rollover) notes.push(`Rollover (opened ${stampLabel(t.openMs)}, closed ${stampLabel(t.closeMs)})`);
-    if (t.tags.longHold) notes.push(`Held ${t.holdMin.toFixed(1)} min`);
-    t.notes = notes.join('; ');
-    t.setup = classifySetup(t.tags);
-  });
-
-  const fullDay = d => `${dayLabel(d)} ${d.getUTCFullYear()}`;
   return {
     title: 'Trade History',
-    period: trades.length ? `${fullDay(trades.reduce((m, t) => (t.dateKey < m.dateKey ? t : m)).date)} – ${fullDay(trades.reduce((m, t) => (t.dateKey > m.dateKey ? t : m)).date)}` : '',
-    headline: {
-      'Total commission paid': money(cents(sum(trades.map(t => t.commission)))),
-      'Total swap paid': money(cents(sum(trades.map(t => t.swap)))),
-    },
+    period: periodOf(trades),
+    headline: costHeadline(trades),
     trades,
     hours: hoursOf(trades),
     findings: [], recommendations: [], openPositions,
@@ -1592,7 +1620,7 @@ function renderCalendarDetail(a) {
   if (!d) { box.innerHTML = ''; return; }
   const p = dayMetricParts(d);
   const cols = TRADE_COLUMNS.filter(c => CAL_TRADE_KEYS.includes(c.key));
-  const st = { rUnit: a.rUnit };
+  const st = { rUnit: a.rUnit, editable: tradeEditable };
   const title = `${WEEKDAYS[d.trades[0].weekday]}, ${d.label} ${d.date.getUTCFullYear()}`;
   const metrics = [['Trades', p.trades], ['Wins / losses', p.wl], ['Gross P / L', p.pl], ['Net P&L', p.net], ['Equity', p.equity]];
   box.innerHTML = `<div class="cal-detail-head">
@@ -2552,7 +2580,7 @@ function wireFilters() {
   document.addEventListener('keydown', e => {
     if (!isDrawerOpen()) {
       const typing = e.target.closest && e.target.closest('input, textarea, select, [contenteditable]');
-      if (e.key === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey && !typing && !$('filterToggle').hidden && !isRulesOpen()) {
+      if (e.key === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey && !typing && !$('filterToggle').hidden && !isRulesOpen() && !isTradeModalOpen()) {
         e.preventDefault();
         setDrawerOpen(true);
       }
@@ -2582,7 +2610,8 @@ const NO_TRADE_DATA_REASON = 'Needs a broker CSV with trade times and costs.';
 const tagLabels = t => TAG_FILTERS.filter(([k]) => t.tags && t.tags[k]).map(([, label]) => label);
 const sideClass = s => ({ buy: 'side-buy', sell: 'side-sell' }[String(s).toLowerCase()] || '');
 const cumOf = (t, st) => (st && st.cum ? st.cum.get(t) : undefined);
-const rOf = (t, st) => (st && Number.isFinite(st.rUnit) && st.rUnit > 0 ? t.pnl / st.rUnit : undefined);
+// Trade-level R multiple: this trade's P&L over its own imported Risk (independent of the Overview 1R); undefined when Risk is unknown.
+const rOf = t => (Number.isFinite(t.risk) && t.risk > 0 && Number.isFinite(t.pnl) ? t.pnl / t.risk : undefined);
 const rrText = r => (Number.isFinite(r) ? `1 : ${(Math.round(r * 100) / 100 || 0).toFixed(2)}` : DASH);
 const costTotal = key => rows => [costsOf(rows)[key] || DASH, ''];
 const timeText = ms => (Number.isFinite(ms) ? stampLabel(ms) : DASH);
@@ -2656,7 +2685,10 @@ const scoreHtml = t => {
 };
 
 const TRADE_COLUMNS = [
-  { key: 'id', label: 'Trade No', type: 'number', visible: true, locked: true, get: t => t.id, text: t => String(t.id) },
+  {
+    key: 'id', label: 'Trade No', type: 'number', visible: true, locked: true, get: t => t.id, text: t => String(t.id),
+    html: t => esc(String(t.id)) + (t.edited ? '<span class="edit-dot" role="img" aria-label="Edited" title="Edited: differs from the CSV file"></span>' : ''),
+  },
   { key: 'date', label: 'Date', type: 'number', visible: true, get: t => t.date.getTime(), text: t => `${WEEKDAYS[t.weekday]} ${dayLabel(t.date)}` },
   { key: 'symbol', label: 'Symbol', type: 'text', visible: true, get: t => t.symbol, text: t => String(t.symbol) },
   {
@@ -2671,6 +2703,7 @@ const TRADE_COLUMNS = [
   { key: 'swap', label: 'Swap', type: 'number', align: 'r', visible: false, needs: 'costs', get: t => t.swap, text: t => moneyOrDash(t.swap), total: costTotal('swap') },
   videoColumn('entryVideo', 'Entry Chart Video', 'Entry Vid'),
   videoColumn('exitVideo', 'Exit Chart Video', 'Exit Vid'),
+  { key: 'risk', label: 'Risk', type: 'number', align: 'r', visible: false, get: t => (Number.isFinite(t.risk) ? t.risk : null), text: t => moneyOrDash(t.risk) },
   {
     key: 'rr', label: 'Avg R:R', type: 'number', align: 'r', visible: false, get: rOf, text: (t, st) => rrText(rOf(t, st)),
     cls: (t, st) => signClass(rOf(t, st)),
@@ -2772,8 +2805,10 @@ function pageWindow(total, pg, size) {
 }
 
 function tradeRowHtml(t, cols, st, day) {
-  const rowCls = day ? ` class="${day.band ? 'day-b' : 'day-a'}${day.start ? ' day-start' : ''}"` : '';
-  return `<tr${rowCls}>${cols.map(c => {
+  const attrs = [];
+  if (day) attrs.push(`class="${day.band ? 'day-b' : 'day-a'}${day.start ? ' day-start' : ''}"`);
+  if (st && st.editable) attrs.push(`tabindex="0" data-trade-id="${esc(t.id)}"`);
+  return `<tr${attrs.length ? ' ' + attrs.join(' ') : ''}>${cols.map(c => {
     const cls = [c.align, c.cls && c.cls(t, st)].filter(Boolean).join(' ');
     return `<td${cls ? ` class="${cls}"` : ''}>${c.html ? c.html(t, st) : esc(c.text(t, st))}</td>`;
   }).join('')}</tr>`;
@@ -2829,10 +2864,36 @@ function csvCell(value, isText) {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-/** Visible columns only, in on-screen order, so the file matches the table. */
-function buildCsv(rows, st) {
-  const lines = [st.cols.map(c => csvCell(c.label, true))];
-  rows.forEach(t => lines.push(st.cols.map(c => csvCell(c.text(t, st), c.type === 'text'))));
+/** Same column names and order as the import file (New.csv); independent of the visible table columns. */
+const EXPORT_HEADER = ['Trade No', 'Symbol', 'Side', 'Open Date', 'Close Date', 'Entry Price', 'Exit Price', 'Qty', 'Fee', 'Swap Fees', 'Net P&L', 'Risk', 'Outcome', 'Entry Setup Score', 'Risk Management Score', 'Stop Loss Discipline Score', 'Exit Management Score', 'Emotion Control Score', 'Entry Chart Video Link', 'Exit Chart Video Link', 'Entry Reason', 'Exit Reason'];
+
+/** Number as stored (trimmed of floating-point noise); empty when missing. */
+const csvNum = v => (typeof v === 'number' && Number.isFinite(v) ? String(Number(v.toPrecision(12))) : '');
+
+/** Epoch ms (wall-clock UTC, as parseTradeTime reads it) -> "MM/DD/YYYY, HH:MM:SS". */
+function csvDate(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  return `${pad2(d.getUTCMonth() + 1)}/${pad2(d.getUTCDate())}/${d.getUTCFullYear()}, ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+}
+
+/** All trade records given, in the import format: every column, whatever the table shows. */
+function buildCsv(rows) {
+  const text = v => (v == null ? '' : v);
+  const lines = [EXPORT_HEADER.map(h => csvCell(h, true))];
+  rows.forEach(t => {
+    const s = t.scores || {};
+    lines.push([
+      csvCell(csvNum(t.id)), csvCell(text(t.symbol), true), csvCell(text(t.side), true),
+      csvCell(csvDate(t.openMs)), csvCell(csvDate(t.closeMs)),
+      csvCell(csvNum(t.entryPrice)), csvCell(csvNum(t.exitPrice)), csvCell(csvNum(t.qty)),
+      csvCell(csvNum(typeof t.commission === 'number' ? Math.abs(t.commission) : t.commission)), csvCell(csvNum(t.swap)), csvCell(csvNum(t.pnl)),
+      csvCell(csvNum(t.risk)), csvCell(csvNum(t.outcome)),
+      csvCell(csvNum(s.setup)), csvCell(csvNum(s.risk)), csvCell(csvNum(s.stopLoss)), csvCell(csvNum(s.exit)), csvCell(csvNum(s.emotion)),
+      csvCell(text(t.entryVideo), true), csvCell(text(t.exitVideo), true),
+      csvCell(text(t.entryReason), true), csvCell(text(t.exitReason), true),
+    ]);
+  });
   return lines.map(l => l.join(',')).join('\r\n');
 }
 
@@ -2898,7 +2959,7 @@ function cumulativeMap(a) {
   return cumulativeCache.get(a);
 }
 
-const tradeLogState = a => ({ query, sortKey, sortDir, cols: pickColumns(visibleCols, tradeCaps), cum: cumulativeMap(a), rUnit: a.rUnit });
+const tradeLogState = a => ({ query, sortKey, sortDir, cols: pickColumns(visibleCols, tradeCaps), cum: cumulativeMap(a), rUnit: a.rUnit, editable: tradeEditable });
 
 function setColMenuOpen(open) {
   $('tradeColMenu').hidden = !open;
@@ -2948,13 +3009,19 @@ function resetTradeLog() {
   query = ''; sortKey = null; sortDir = 'asc'; page = 1;
   $('tradeLogSearch').value = '';
   setColMenuOpen(false);
-  tradeCaps = { times: filterCtx.hasTimes, costs: costsOf(fullJournal.trades).commission !== null, scores: fullJournal.trades.some(hasScore) };
+  tradeCaps = readTradeCaps();
+}
+
+/** What the loaded trades support: times and costs (a journal .md has neither) and scores. */
+function readTradeCaps() {
+  return { times: filterCtx.hasTimes, costs: costsOf(fullJournal.trades).commission !== null, scores: fullJournal.trades.some(hasScore) };
 }
 
 function exportTradeCsv() {
   if (!currentAnalytics) return;
   const st = tradeLogState(currentAnalytics);
-  downloadText('trades.csv', '\uFEFF' + buildCsv(tradeLogRows(currentAnalytics.trades, st), st), 'text/csv;charset=utf-8');
+  const base = sourceName.replace(/\.[^./\\]*$/, '').replace(/[\\/:*?"<>|]/g, '_').trim() || 'trades';
+  downloadText(`${base}_updated.csv`, '\uFEFF' + buildCsv(tradeLogRows(currentAnalytics.trades, st)), 'text/csv;charset=utf-8');
 }
 
 /**
@@ -3061,6 +3128,645 @@ function wireTradeLog() {
     // Keep keyboard focus when the clicked button has just been disabled.
     const open = b.disabled && $('tradeLogPager').querySelector('button:not(:disabled)');
     if (open) open.focus();
+  });
+}
+
+/* ==========================================================================
+   8b. TRADE EDITING  -  click a row to view / edit every stored field of a trade
+   The browser cannot overwrite the CSV, so an edit is kept as a per-trade override of the file's values in
+   localStorage (only the fields that differ) and re-applied whenever a file with the same name is opened again.
+   ========================================================================== */
+
+const scoreField = key => `${key}Score`;
+/** Every editable value of a trade, as a flat record; this is also the shape of a saved override. Fee is positive. */
+const EDIT_FIELDS = ['symbol', 'side', 'openMs', 'closeMs', 'entryPrice', 'exitPrice', 'qty', 'fee', 'swap', 'pnl', 'risk', 'outcome',
+  ...SCORE_LABELS.map(([k]) => scoreField(k)), 'entryVideo', 'exitVideo', 'entryReason', 'exitReason'];
+
+const NUMBER_TEXT = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+/** Strict number from form text (unlike parseFloat, "12abc" is not a number); NaN when invalid. */
+const strictNumber = v => { const s = String(v == null ? '' : v).trim(); return NUMBER_TEXT.test(s) ? Number(s) : NaN; };
+const isoSeconds = ms => new Date(ms).toISOString().slice(0, 19); // wall-clock UTC, the value of a datetime-local input
+const precise = n => Number(n.toPrecision(12)); // the precision csvNum keeps on export
+
+function tradeToFields(t) {
+  const s = t.scores || {};
+  const f = {
+    symbol: String(t.symbol), side: String(t.side), openMs: t.openMs, closeMs: t.closeMs,
+    entryPrice: t.entryPrice, exitPrice: t.exitPrice, qty: t.qty,
+    fee: Math.abs(t.commission), swap: t.swap, pnl: t.pnl,
+    risk: Number.isFinite(t.risk) ? t.risk : null,
+    outcome: t.outcome === 0 || t.outcome === 1 ? t.outcome : null,
+    entryVideo: t.entryVideo || '', exitVideo: t.exitVideo || '', entryReason: t.entryReason || '', exitReason: t.exitReason || '',
+  };
+  SCORE_LABELS.forEach(([k]) => { f[scoreField(k)] = Number.isFinite(s[k]) ? s[k] : null; });
+  return f;
+}
+
+/** Trade properties for a full set of editable fields (derived values are rebuilt by finalizeTrades). */
+function fieldsToPatch(f) {
+  const scores = {};
+  SCORE_LABELS.forEach(([k]) => { scores[k] = f[scoreField(k)]; });
+  return {
+    symbol: f.symbol, side: f.side, openMs: f.openMs, closeMs: f.closeMs,
+    entryPrice: f.entryPrice, exitPrice: f.exitPrice, qty: f.qty,
+    commission: -Math.abs(f.fee), swap: f.swap, pnl: f.pnl, risk: f.risk, outcome: f.outcome, scores,
+    entryVideo: f.entryVideo, exitVideo: f.exitVideo, entryReason: f.entryReason, exitReason: f.exitReason,
+  };
+}
+
+/** Editable fields as the text a form control holds. */
+function fieldsToRaw(f) {
+  const raw = {};
+  EDIT_FIELDS.forEach(k => {
+    const v = f[k];
+    raw[k] = v == null ? '' : typeof v !== 'number' ? String(v) : /Ms$/.test(k) ? (Number.isFinite(v) ? isoSeconds(v) : '') : csvNum(v);
+  });
+  return raw;
+}
+
+/**
+ * Validate and clean the text of the edit form (same rules as the CSV importer: parseRisk, parseScore, parseOutcome, cleanUrl,
+ * parseReason). Returns { ok, errors: { field: message }, fields } where `fields` holds the cleaned value of every valid field.
+ * `base` are the trade's current fields: a side that is neither Buy nor Sell is accepted while it is left unchanged.
+ */
+function validateTradeFields(raw, base = {}) {
+  const errors = {}, f = {};
+  const val = k => (raw[k] == null ? '' : String(raw[k]));
+  const fail = (k, msg) => { errors[k] = msg; };
+
+  const symbol = val('symbol').replace(/\s+/g, ' ').trim();
+  if (!symbol) fail('symbol', 'Symbol is required.');
+  else if (/^[=+\-@]/.test(symbol)) fail('symbol', 'Symbol cannot start with = + - or @.');
+  else if (symbol.length > 32) fail('symbol', 'Symbol is too long (32 characters at most).');
+  else f.symbol = symbol;
+
+  const side = val('side').trim();
+  if (/^(buy|sell)$/i.test(side)) f.side = side[0].toUpperCase() + side.slice(1).toLowerCase();
+  else if (side && side === base.side) f.side = side;
+  else fail('side', 'Choose Buy or Sell.');
+
+  ['openMs', 'closeMs'].forEach(k => {
+    const s = val(k).trim();
+    const ms = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?$/.test(s) ? parseTradeTime(s) : NaN;
+    if (Number.isFinite(ms) && isoDay(ms) === s.slice(0, 10)) f[k] = ms;
+    else fail(k, s ? 'Enter a valid date and time.' : 'Date and time are required.');
+  });
+  if (Number.isFinite(f.openMs) && Number.isFinite(f.closeMs) && f.closeMs < f.openMs) fail('closeMs', 'Close must be at or after Open.');
+
+  const num = (k, label, { gt, ge, blank } = {}) => {
+    const s = val(k).trim();
+    if (s === '') { if (blank === undefined) fail(k, `${label} is required.`); else f[k] = blank; return; }
+    const n = strictNumber(s);
+    if (!Number.isFinite(n)) fail(k, 'Enter a number.');
+    else if (ge !== undefined && n < ge) fail(k, `Must be ${ge} or more.`);
+    else if (gt !== undefined && n <= gt) fail(k, `Must be more than ${gt}.`);
+    else f[k] = n;
+  };
+  num('entryPrice', 'Entry price', { ge: 0 });
+  num('exitPrice', 'Exit price', { ge: 0 });
+  num('qty', 'Qty', { gt: 0 });
+  num('fee', 'Fee', { ge: 0 });
+  num('swap', 'Swap', { blank: 0 });
+  num('pnl', 'Net P&L');
+  if (Number.isFinite(f.pnl)) f.pnl = cents(f.pnl);
+
+  const riskText = val('risk').trim();
+  if (riskText === '') f.risk = null;
+  else {
+    const n = strictNumber(riskText);
+    if (Number.isFinite(n) && n > 0) f.risk = parseRisk(riskText);
+    else fail('risk', Number.isFinite(n) ? 'Must be more than 0, or leave empty.' : 'Enter a number, or leave empty.');
+  }
+
+  const outcome = val('outcome').trim();
+  if (outcome === '' || outcome === '0' || outcome === '1') f.outcome = parseOutcome(outcome);
+  else fail('outcome', 'Choose Yes, No or not set.');
+
+  SCORE_LABELS.forEach(([k]) => {
+    const key = scoreField(k), s = val(key).trim();
+    if (s === '') f[key] = null;
+    else if (parseScore(s) !== null) f[key] = parseScore(s);
+    else fail(key, 'Whole number from 1 to 5, or leave empty.');
+  });
+
+  ['entryVideo', 'exitVideo'].forEach(k => {
+    const u = val(k).trim();
+    if (!u) f[k] = '';
+    else if (/\s/.test(u) || !cleanUrl(u)) fail(k, 'Enter a link starting with http:// or https://, or leave empty.');
+    else f[k] = u;
+  });
+
+  // The importer splits on line breaks, so a multi-line reason would corrupt an export.
+  ['entryReason', 'exitReason'].forEach(k => { f[k] = parseReason(val(k).replace(/\s*[\r\n\u2028\u2029]+\s*/g, ' ')); });
+
+  return { ok: Object.keys(errors).length === 0, errors, fields: f };
+}
+
+/** Same value? Numbers compare at export precision, Buy/Sell ignores case. */
+function sameField(key, a, b) {
+  if (typeof a === 'number' && typeof b === 'number') return precise(a) === precise(b);
+  if (key === 'side') return String(a).toLowerCase() === String(b).toLowerCase();
+  return a === b;
+}
+
+/** The fields of `next` that differ from `original`: exactly what gets stored. */
+function diffFields(original, next) {
+  const out = {};
+  EDIT_FIELDS.forEach(k => { if (k in next && !sameField(k, original[k], next[k])) out[k] = next[k]; });
+  return out;
+}
+
+/** Stored overrides run through the same validators as the form; anything invalid or unchanged is dropped. */
+function sanitizeOverrides(stored, base) {
+  if (!stored || typeof stored !== 'object') return {};
+  const ov = {};
+  EDIT_FIELDS.forEach(k => { if (Object.prototype.hasOwnProperty.call(stored, k)) ov[k] = stored[k]; });
+  const check = () => validateTradeFields(fieldsToRaw({ ...base, ...ov }), base);
+  for (let i = 0; i <= EDIT_FIELDS.length; i++) {
+    const { errors } = check();
+    const bad = new Set(Object.keys(errors).filter(k => k in ov));
+    // Close before Open is reported on Close, but either stored time may be the cause.
+    if (errors.closeMs && ('openMs' in ov || 'closeMs' in ov)) { bad.add('openMs'); bad.add('closeMs'); }
+    if (!bad.size) break;
+    bad.forEach(k => delete ov[k]);
+  }
+  const { fields } = check();
+  const cleaned = {};
+  Object.keys(ov).forEach(k => { if (k in fields) cleaned[k] = fields[k]; });
+  return diffFields(base, { ...base, ...cleaned });
+}
+
+/** Apply the stored overrides ({ "<tradeNo>": { field: value } }) to parsed trades; the caller re-finalizes. Returns the number of edited trades. */
+function applyEdits(trades, fileEdits) {
+  let n = 0;
+  if (!fileEdits) return n;
+  trades.forEach(t => {
+    const key = String(t.tradeNo);
+    if (!Object.prototype.hasOwnProperty.call(fileEdits, key)) return;
+    const base = tradeToFields(t);
+    const ov = sanitizeOverrides(fileEdits[key], base);
+    if (!Object.keys(ov).length) return;
+    Object.assign(t, fieldsToPatch({ ...base, ...ov }));
+    t.edited = true;
+    n++;
+  });
+  return n;
+}
+
+/** Re-derive everything that depends on the trades after an edit: ids, balance, tags, notes, period, cost totals, hour table. */
+function rebuildJournal(journal) {
+  const trades = finalizeTrades([...journal.trades], true); // a new array also drops the footer's cached cost totals
+  return Object.assign(journal, { trades, period: periodOf(trades), headline: costHeadline(trades), hours: hoursOf(trades) });
+}
+
+/* ---- persistence ---- */
+
+const STORE_TRADE_EDITS = 'tj.tradeEdits', TRADE_EDITS_VERSION = 1;
+const emptyEditStore = () => ({ version: TRADE_EDITS_VERSION, files: Object.create(null) });
+
+/** { version, files: { "<file name>": { "<tradeNo>": { field: value } } } }; corrupt or unknown data reads as empty. */
+function parseEditStore(text) {
+  const store = emptyEditStore();
+  try {
+    const data = JSON.parse(text);
+    if (!data || data.version !== TRADE_EDITS_VERSION || !data.files || typeof data.files !== 'object') return store;
+    Object.entries(data.files).forEach(([name, trades]) => {
+      if (!trades || typeof trades !== 'object' || Array.isArray(trades)) return;
+      const clean = Object.create(null);
+      Object.entries(trades).forEach(([no, ov]) => { if (/^\d+$/.test(no) && ov && typeof ov === 'object' && !Array.isArray(ov)) clean[no] = ov; });
+      if (Object.keys(clean).length) store.files[name] = clean;
+    });
+  } catch (err) { /* corrupt JSON: start empty */ }
+  return store;
+}
+
+/** Store one trade's overrides; none left removes the entry (and the file once it has no edits). */
+function setTradeOverrides(store, name, id, overrides) {
+  const key = String(id);
+  if (Object.keys(overrides).length) {
+    if (!store.files[name]) store.files[name] = Object.create(null);
+    store.files[name][key] = overrides;
+  } else if (store.files[name]) {
+    delete store.files[name][key];
+    if (!Object.keys(store.files[name]).length) delete store.files[name];
+  }
+}
+
+const loadEdits = () => parseEditStore(storeGet(STORE_TRADE_EDITS));
+
+/** True when the edits were written and read back (localStorage can be missing, blocked or full). */
+function saveEdits(store) {
+  try {
+    const json = JSON.stringify(store);
+    localStorage.setItem(STORE_TRADE_EDITS, json);
+    return localStorage.getItem(STORE_TRADE_EDITS) === json;
+  } catch (err) {
+    return false;
+  }
+}
+
+let tradeEditable = false;      // only trade-format CSVs carry editable fields
+let tradeOriginals = new Map(); // Trade No -> fields as read from the file ("Reset to original", "edited" detection)
+let tradeEdits = emptyEditStore();
+
+/** Called by loadFile before the filter context is built: snapshot the file's values, then apply this file's saved edits. */
+function prepareTradeEdits(journal, name) {
+  tradeEditable = journal.trades.every(t => Number.isInteger(t.tradeNo));
+  tradeOriginals = new Map();
+  if (!tradeEditable) return;
+  journal.trades.forEach(t => tradeOriginals.set(t.id, tradeToFields(t)));
+  tradeEdits = loadEdits();
+  if (applyEdits(journal.trades, tradeEdits.files[name])) rebuildJournal(journal);
+}
+
+/** Set every editable field of trade `id`, persist the differences from the file, and re-render the dashboard in place. */
+function commitTradeEdit(id, fields) {
+  const trade = fullJournal.trades.find(t => t.id === id);
+  const original = tradeOriginals.get(id);
+  if (!trade || !original) return null;
+  const overrides = diffFields(original, fields);
+  // Untouched fields keep the file's exact values.
+  Object.assign(trade, fieldsToPatch({ ...original, ...overrides }));
+  if (Object.keys(overrides).length) trade.edited = true; else delete trade.edited;
+  setTradeOverrides(tradeEdits, sourceName, id, overrides);
+  const persisted = saveEdits(tradeEdits);
+
+  rebuildJournal(fullJournal);
+  filterCtx = buildFilterContext(fullJournal);
+  tradeCaps = readTradeCaps();
+  renderMultiOptions();
+  applyCapabilities();
+  const scrollY = window.scrollY, box = $('tradeLogTable'), boxLeft = box.scrollLeft, boxTop = box.scrollTop;
+  renderDailyLimits();
+  refresh({ keepPage: true });
+  window.scrollTo({ top: scrollY, behavior: 'instant' });
+  box.scrollLeft = boxLeft; box.scrollTop = boxTop;
+  return { persisted, hidden: applyFilters([trade], filters).length === 0 };
+}
+
+let toastTimer = 0;
+function showToast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.classList.remove('show'); }, 6000);
+}
+
+/* ---- modal ---- */
+
+const MISSING_KEYS = ['entryPrice', 'exitPrice', 'qty', 'risk', 'outcome', ...SCORE_LABELS.map(([k]) => scoreField(k)), 'entryVideo', 'exitVideo', 'entryReason', 'exitReason'];
+const isRawMissing = (key, text) => { const v = String(text).trim(); return ['entryPrice', 'exitPrice', 'qty'].includes(key) ? !(Number(v) > 0) : v === ''; };
+
+const SCORE_OPTIONS = [['', '— not set'], ...[1, 2, 3, 4, 5].map(n => [String(n), String(n)])];
+const TRADE_FORM = [
+  { title: 'Identity', fields: [
+    { key: 'tradeNo', label: 'Trade No', kind: 'readonly', hint: 'Identifies the trade; it cannot be changed.' },
+    { key: 'symbol', label: 'Symbol', kind: 'text' },
+    { key: 'side', label: 'Side', kind: 'select', options: [['Buy', 'Buy'], ['Sell', 'Sell']] },
+  ] },
+  { title: 'Timing', fields: [
+    { key: 'openMs', label: 'Open date-time', kind: 'datetime' },
+    { key: 'closeMs', label: 'Close date-time', kind: 'datetime' },
+  ] },
+  { title: 'Prices & size', fields: [
+    { key: 'entryPrice', label: 'Entry price', kind: 'number' },
+    { key: 'exitPrice', label: 'Exit price', kind: 'number' },
+    { key: 'qty', label: 'Qty', kind: 'number' },
+    { key: 'fee', label: 'Fee', kind: 'number', money: true, hint: 'Shown as a positive cost.' },
+    { key: 'swap', label: 'Swap fees', kind: 'number', money: true },
+    { key: 'pnl', label: 'Net P&L', kind: 'number', money: true, hint: 'Not auto-calculated: stored as entered (the CSV value already includes fee and swap).' },
+    { key: 'risk', label: 'Risk', kind: 'number', money: true, hint: 'Amount at risk; leave empty if unknown.' },
+  ] },
+  { title: 'Review', fields: [
+    { key: 'outcome', label: 'Outcome', kind: 'select', options: [['', '— not set'], ['1', 'Yes (1)'], ['0', 'No (0)']], hint: 'Does the trade meet your strategy?' },
+    ...SCORE_LABELS.map(([k, label]) => ({ key: scoreField(k), label, kind: 'select', options: SCORE_OPTIONS, suffix: ' / 5' })),
+  ] },
+  { title: 'Media & notes', fields: [
+    { key: 'entryVideo', label: 'Entry chart video link', kind: 'url', wide: true },
+    { key: 'exitVideo', label: 'Exit chart video link', kind: 'url', wide: true },
+    { key: 'entryReason', label: 'Entry reason', kind: 'area', wide: true, hint: 'Line breaks are converted to spaces.' },
+    { key: 'exitReason', label: 'Exit reason', kind: 'area', wide: true, hint: 'Line breaks are converted to spaces.' },
+  ] },
+];
+
+const tradeModal = { open: false, id: null, row: null, scope: '', mode: 'view', confirm: null, touched: new Set(), attempted: false, initial: null, onlyMissing: false };
+const isTradeModalOpen = () => tradeModal.open;
+const modalTrade = () => (fullJournal ? fullJournal.trades.find(t => t.id === tradeModal.id) : null);
+
+function totalScoreHtml(raw) {
+  const vals = SCORE_LABELS.map(([k]) => parseScore(raw[scoreField(k)]));
+  const total = vals.every(v => v !== null) ? sum(vals) : null;
+  const color = getScoreColor(total);
+  return `Total score <strong${color ? ` style="color:${color}"` : ''}>${total === null ? DASH : total}/${SCORE_MAX_TOTAL}</strong>${total === null ? '<span class="hint"> needs all five scores</span>' : ''}`;
+}
+
+const urlOk = text => { const u = String(text).trim(); return !!u && !/\s/.test(u) && !!cleanUrl(u); };
+
+function tradeFieldView(def, trade, fields, raw) {
+  const k = def.key;
+  const missing = MISSING_KEYS.includes(k) && isRawMissing(k, raw[k]);
+  let body;
+  if (missing) body = '<span class="tm-missing">Missing</span>';
+  else if (k === 'tradeNo') body = esc(String(trade.id));
+  else if (def.kind === 'datetime') body = esc(csvDate(fields[k]));
+  else if (k === 'outcome') body = fields[k] === 1 ? 'Yes (meets strategy)' : 'No (does not meet strategy)';
+  else if (def.suffix) body = esc(`${fields[k]}${def.suffix}`);
+  else if (def.kind === 'url') body = `<span class="tm-long">${esc(fields[k])}</span> <a class="tm-open" href="${esc(fields[k])}" target="_blank" rel="noopener noreferrer">Open</a>`;
+  else if (def.kind === 'area') body = `<span class="tm-long">${esc(fields[k])}</span>`;
+  else if (def.money) body = `<span class="${k === 'pnl' || k === 'swap' ? signClass(fields[k]) : ''}">${esc(money(fields[k], k === 'pnl' || k === 'swap'))}</span>`;
+  else body = esc(raw[k]);
+  return `<div class="tm-field${def.wide ? ' wide' : ''}${missing ? ' was-missing' : ''}"><dt class="f-label">${esc(def.label)}</dt><dd class="tm-value">${body}</dd></div>`;
+}
+
+function tradeFieldEdit(def, trade, raw) {
+  const k = def.key, id = `tmf-${k}`, v = raw[k] == null ? '' : raw[k];
+  const missable = MISSING_KEYS.includes(k);
+  const missing = missable && isRawMissing(k, v);
+  const cls = `tm-field${def.wide ? ' wide' : ''}${missing ? ' was-missing' : ''}`;
+  const badge = missable ? ` <span class="tm-missing" data-missing-for="${k}"${missing ? '' : ' hidden'}>Missing</span>` : '';
+  const label = `<label class="f-label" for="${id}">${esc(def.label)}${badge}</label>`;
+  if (def.kind === 'readonly') {
+    return `<div class="${cls}"><span class="f-label">${esc(def.label)}</span><div class="tm-value">${esc(String(trade.id))}</div><span class="hint">${esc(def.hint)}</span></div>`;
+  }
+  const attrs = `id="${id}" data-key="${k}" aria-describedby="tmm-${k}${def.hint ? ` tmh-${k}` : ''}"`;
+  let control;
+  if (def.kind === 'select') {
+    const opts = def.options.map(([val, text]) => [val, text]);
+    if (!opts.some(([val]) => val.toLowerCase() === v.toLowerCase())) opts.push([v, v]);
+    control = `<select class="f-input" ${attrs}>${opts.map(([val, text]) => `<option value="${esc(val)}"${val.toLowerCase() === v.toLowerCase() ? ' selected' : ''}>${esc(text)}</option>`).join('')}</select>`;
+  } else if (def.kind === 'area') {
+    control = `<textarea class="f-input" rows="3" ${attrs}>${esc(v)}</textarea>`;
+  } else if (def.kind === 'datetime') {
+    control = `<input class="f-input" type="datetime-local" step="1" value="${esc(v)}" ${attrs}>`;
+  } else if (def.kind === 'number') {
+    control = `<input class="f-input" type="text" inputmode="decimal" autocomplete="off" value="${esc(v)}" ${attrs}>`;
+  } else if (def.kind === 'url') {
+    control = `<div class="tm-url"><input class="f-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" value="${esc(v)}" ${attrs}>`
+      + `<a class="tm-open" id="tmo-${k}" target="_blank" rel="noopener noreferrer"${urlOk(v) ? ` href="${esc(v.trim())}"` : ' hidden'}>Open</a></div>`;
+  } else {
+    control = `<input class="f-input" type="text" autocomplete="off" spellcheck="false" value="${esc(v)}" ${attrs}>`;
+  }
+  const hint = def.hint ? `<span class="hint" id="tmh-${k}">${esc(def.hint)}</span>` : '';
+  return `<div class="${cls}">${label}${control}${hint}<span class="f-msg" id="tmm-${k}"></span></div>`;
+}
+
+function tradeDerivedHtml(t) {
+  const rows = [
+    ['Trading day', `${WEEKDAYS[t.weekday]} ${fullDay(t.date)}`],
+    ['Hold time', Number.isFinite(t.holdMin) ? `${t.holdMin.toFixed(1)} min` : DASH],
+    ['Setup type', t.setup || DASH],
+    ['Tags', tagLabels(t).join(', ') || DASH],
+    ['Notes', t.notes || DASH],
+    ['Running balance', money(t.balance, true)],
+  ];
+  return `<section class="tm-section tm-derived"><h3 class="tm-h">Derived <span class="hint">read-only, from the saved values</span></h3><dl class="tm-grid">`
+    + rows.map(([label, v]) => `<div class="tm-field${label === 'Notes' ? ' wide' : ''}"><dt class="f-label">${esc(label)}</dt><dd class="tm-value">${esc(v)}</dd></div>`).join('')
+    + '</dl></section>';
+}
+
+/** The dialog body for a trade: read-only values with "Missing" badges (view) or labelled inputs (edit). `raw` is the text of every field. */
+function renderTradeForm(trade, mode, raw) {
+  const edit = mode === 'edit';
+  const fields = tradeToFields(trade);
+  const sections = TRADE_FORM.map(sec => {
+    const cells = sec.fields.map(def => (edit ? tradeFieldEdit(def, trade, raw) : tradeFieldView(def, trade, fields, raw))).join('');
+    const total = sec.title === 'Review' ? `<div class="tm-total" id="tmTotal">${totalScoreHtml(raw)}</div>` : '';
+    return `<section class="tm-section"><h3 class="tm-h">${esc(sec.title)}</h3>${edit ? `<div class="tm-grid">${cells}</div>` : `<dl class="tm-grid">${cells}</dl>`}${total}</section>`;
+  });
+  return `<div class="tm-tools"><label class="tm-check"><input type="checkbox" id="tmOnlyMissing"> Highlight missing only</label></div>`
+    + `<p class="tm-none" id="tmNone" hidden>Nothing is missing on this trade.</p>${sections.join('')}${tradeDerivedHtml(trade)}`;
+}
+
+/** "Highlight missing only": hide every field (and section) that had a value when the dialog was rendered. */
+function syncOnlyMissing() {
+  const only = tradeModal.onlyMissing, body = $('tmBody');
+  $('tmOnlyMissing').checked = only;
+  body.classList.toggle('only-missing', only);
+  body.querySelectorAll('.tm-section').forEach(s => { s.hidden = only && !s.querySelector('.was-missing'); });
+  $('tmNone').hidden = !(only && !body.querySelector('.was-missing'));
+}
+
+function readTradeForm() {
+  const raw = {};
+  EDIT_FIELDS.forEach(k => { const el = $(`tmf-${k}`); raw[k] = el ? el.value : ''; });
+  return raw;
+}
+
+const isTradeFormDirty = () => {
+  const m = tradeModal;
+  if (m.mode !== 'edit' || !m.initial) return false;
+  const raw = readTradeForm();
+  return EDIT_FIELDS.some(k => raw[k] !== m.initial[k]);
+};
+
+function paintTradeErrors(errors) {
+  const m = tradeModal;
+  EDIT_FIELDS.forEach(k => {
+    const el = $(`tmf-${k}`), msg = $(`tmm-${k}`);
+    if (!el || !msg) return;
+    const show = !!errors[k] && (m.attempted || m.touched.has(k));
+    msg.textContent = show ? errors[k] : '';
+    if (show) el.setAttribute('aria-invalid', 'true'); else el.removeAttribute('aria-invalid');
+  });
+}
+
+/** Footer buttons, the title and the edited badge for the current mode. */
+function syncTradeModalChrome() {
+  const m = tradeModal, trade = modalTrade();
+  if (!trade) return;
+  const edit = m.mode === 'edit', confirming = !!m.confirm;
+  $('tmTitle').textContent = `Trade #${trade.id} · ${trade.symbol}`;
+  $('tmEdited').hidden = !trade.edited;
+  $('tmReset').hidden = !trade.edited || confirming;
+  $('tmCancel').hidden = confirming;
+  $('tmCancel').textContent = edit ? 'Cancel' : 'Close';
+  $('tmEdit').hidden = edit || confirming;
+  $('tmSave').hidden = !edit || confirming;
+  $('tmSave').disabled = !isTradeFormDirty();
+  $('tmSave').title = $('tmSave').disabled ? 'Nothing has changed yet' : '';
+  $('tmConfirm').hidden = !confirming;
+}
+
+/** Live feedback while editing: missing badges, the Open links, the total score, inline errors and the Save button. */
+function syncTradeForm() {
+  if (tradeModal.mode !== 'edit') return;
+  const raw = readTradeForm(), trade = modalTrade();
+  $('tmBody').querySelectorAll('[data-missing-for]').forEach(b => { b.hidden = !isRawMissing(b.dataset.missingFor, raw[b.dataset.missingFor]); });
+  ['entryVideo', 'exitVideo'].forEach(k => {
+    const a = $(`tmo-${k}`), ok = urlOk(raw[k]);
+    a.hidden = !ok;
+    if (ok) a.href = raw[k].trim();
+  });
+  $('tmTotal').innerHTML = totalScoreHtml(raw);
+  paintTradeErrors(validateTradeFields(raw, tradeToFields(trade)).errors);
+  syncTradeModalChrome();
+}
+
+function setTradeModalMode(mode) {
+  const m = tradeModal, trade = modalTrade();
+  m.mode = mode;
+  m.confirm = null;
+  m.touched = new Set();
+  m.attempted = false;
+  m.initial = fieldsToRaw(tradeToFields(trade));
+  $('tmBody').innerHTML = renderTradeForm(trade, mode, m.initial);
+  // Compare against what the controls actually hold (a select or date input may normalise the text it was given).
+  if (mode === 'edit') m.initial = readTradeForm();
+  syncOnlyMissing();
+  syncTradeModalChrome();
+}
+
+function setTradeConfirm(kind) {
+  const m = tradeModal;
+  m.confirm = kind;
+  if (kind) {
+    const id = m.id;
+    $('tmConfirmText').textContent = kind === 'reset'
+      ? `Reset Trade #${id} to the values in the CSV file? Its saved edits will be removed.`
+      : 'Discard your unsaved changes?';
+    $('tmConfirmYes').textContent = kind === 'reset' ? 'Reset' : 'Discard';
+    $('tmConfirmNo').textContent = kind === 'reset' ? 'Cancel' : 'Keep editing';
+  }
+  syncTradeModalChrome();
+  if (kind) $('tmConfirmNo').focus();
+}
+
+function openTradeModal(id, row, scope) {
+  const m = tradeModal;
+  if (!tradeEditable || m.open || !fullJournal || !fullJournal.trades.some(t => t.id === id)) return;
+  Object.assign(m, { open: true, id, row, scope, onlyMissing: false });
+  setTradeModalMode('view');
+  const gap = window.innerWidth - document.documentElement.clientWidth;
+  document.body.style.paddingRight = gap > 0 ? `${gap}px` : '';
+  document.body.classList.add('modal-open');
+  $('tradeModal').hidden = false;
+  $('tmBody').scrollTop = 0;
+  $('tmDialog').focus();
+}
+
+/** Hide the dialog and hand focus back to the row it came from (found again by Trade No if the table was re-rendered). */
+function closeTradeModal() {
+  const m = tradeModal;
+  if (!m.open) return;
+  m.open = false;
+  $('tradeModal').hidden = true;
+  document.body.classList.remove('modal-open');
+  document.body.style.paddingRight = '';
+  const box = $(m.scope);
+  const row = m.row && m.row.isConnected ? m.row : box.querySelector(`tr[data-trade-id="${m.id}"]`);
+  m.row = null;
+  const target = row || $('tradeLogTable');
+  if (!row) target.tabIndex = -1;
+  target.focus({ preventScroll: true });
+}
+
+/** Cancel, Esc, the X and the backdrop: confirm first when there are unsaved changes. */
+function requestCloseTradeModal() {
+  const m = tradeModal;
+  if (m.confirm) { setTradeConfirm(null); $((m.mode === 'edit' ? 'tmSave' : 'tmCancel')).focus(); return; }
+  if (isTradeFormDirty()) { setTradeConfirm('discard'); return; }
+  closeTradeModal();
+}
+
+function submitTradeForm(e) {
+  e.preventDefault();
+  const m = tradeModal, trade = modalTrade();
+  if (m.mode !== 'edit' || m.confirm || !trade || !isTradeFormDirty()) return;
+  m.attempted = true;
+  const result = validateTradeFields(readTradeForm(), tradeToFields(trade));
+  paintTradeErrors(result.errors);
+  if (!result.ok) {
+    const first = $('tmBody').querySelector('[aria-invalid="true"]');
+    if (first) first.focus();
+    return;
+  }
+  const id = m.id;
+  const done = commitTradeEdit(id, result.fields);
+  closeTradeModal();
+  if (!done) return;
+  const hidden = `Trade #${id} is hidden by the current filters`;
+  showToast(done.persisted
+    ? (done.hidden ? `Saved. ${hidden}` : `Trade #${id} saved`)
+    : `Saved for this session only – use Export CSV to keep your changes${done.hidden ? `. ${hidden}` : ''}`);
+}
+
+function resetTradeEdit() {
+  const id = tradeModal.id;
+  const done = commitTradeEdit(id, tradeOriginals.get(id));
+  closeTradeModal();
+  if (done) showToast(done.persisted ? `Trade #${id} reset to the original values` : 'Reset for this session only – the saved edit could not be removed from this browser');
+}
+
+/** Keep Tab inside the dialog. */
+function trapTradeFocus(e) {
+  const dialog = $('tmDialog');
+  const items = [...dialog.querySelectorAll('a[href], button, input, select, textarea')].filter(el => !el.disabled && !el.hidden && el.offsetParent !== null);
+  if (!items.length) { e.preventDefault(); dialog.focus(); return; }
+  const first = items[0], last = items[items.length - 1], active = document.activeElement;
+  const inside = dialog.contains(active) && active !== dialog;
+  if (e.shiftKey && (!inside || active === first)) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && (!inside || active === last)) { e.preventDefault(); first.focus(); }
+}
+
+/** One delegated listener per table: rows are replaced on every render. Links, score tooltips, sort buttons and text selections keep their own behaviour. */
+function wireTradeRows(box, scope) {
+  const rowOf = e => (e.target.closest ? e.target.closest('tr[data-trade-id]') : null);
+  box.addEventListener('click', e => {
+    const row = rowOf(e);
+    if (!row || e.target.closest('a, button, .score-cell')) return;
+    const sel = window.getSelection && window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim()) return;
+    openTradeModal(Number(row.dataset.tradeId), row, scope);
+  });
+  box.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const row = rowOf(e);
+    if (!row || e.target !== row) return;
+    e.preventDefault();
+    openTradeModal(Number(row.dataset.tradeId), row, scope);
+  });
+}
+
+function wireTradeModal() {
+  wireTradeRows($('tradeLogTable'), 'tradeLogTable');
+  wireTradeRows($('calDetail'), 'calDetail');
+  const m = tradeModal, form = $('tmForm');
+  const touch = key => {
+    m.touched.add(key);
+    if (key === 'openMs' || key === 'closeMs') { m.touched.add('openMs'); m.touched.add('closeMs'); }
+  };
+  const onField = e => {
+    if (e.target.id === 'tmOnlyMissing') { m.onlyMissing = e.target.checked; syncOnlyMissing(); return; }
+    const key = e.target.dataset && e.target.dataset.key;
+    if (!key) return;
+    touch(key);
+    syncTradeForm();
+  };
+  form.addEventListener('input', onField);
+  form.addEventListener('change', onField);
+  form.addEventListener('focusout', e => {
+    const key = e.target.dataset && e.target.dataset.key;
+    if (key && m.mode === 'edit') { touch(key); syncTradeForm(); }
+  });
+  form.addEventListener('submit', submitTradeForm);
+  $('tmEdit').addEventListener('click', () => {
+    setTradeModalMode('edit');
+    const inputs = [...$('tmBody').querySelectorAll('.f-input')].filter(el => el.offsetParent !== null);
+    (inputs.find(el => el.closest('.was-missing')) || inputs[0] || $('tmDialog')).focus();
+  });
+  ['tmCancel', 'tmClose', 'tmBackdrop'].forEach(id => $(id).addEventListener('click', requestCloseTradeModal));
+  $('tmReset').addEventListener('click', () => setTradeConfirm('reset'));
+  $('tmConfirmNo').addEventListener('click', () => requestCloseTradeModal());
+  $('tmConfirmYes').addEventListener('click', () => { if (m.confirm === 'reset') resetTradeEdit(); else closeTradeModal(); });
+
+  // Capture phase on window: Escape belongs to the dialog alone, so no drawer, tooltip or calendar handler also reacts to it.
+  window.addEventListener('keydown', e => {
+    if (!m.open) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); requestCloseTradeModal(); } else if (e.key === 'Tab') trapTradeFocus(e);
+  }, true);
+  document.addEventListener('focusin', e => {
+    if (m.open && !$('tmDialog').contains(e.target)) $('tmDialog').focus();
   });
 }
 
@@ -3236,6 +3942,7 @@ function loadFile(text, name) {
   try {
     const journal = /^\s*(?:[^,\r\n]*,)?\s*symbol\s*,/i.test(text) ? parseTradesCsv(text) : parseJournal(text);
     if (!journal.trades.length) throw new Error('No closed trades found. Expected a trades CSV (Symbol, Side, Open Date, Close Date, Entry Price, Exit Price, Qty, Fee, Swap Fees, Net P&L) or a journal .md with a "Trade-by-Trade Detail" section.');
+    prepareTradeEdits(journal, name);
     fullJournal = journal;
     sourceName = name;
     filterCtx = buildFilterContext(journal);
@@ -3272,8 +3979,8 @@ function loadFile(text, name) {
   }
 }
 
-/** Filter -> analyse -> render. The full journal is never re-parsed; only the selected trades are re-analysed. */
-function refresh() {
+/** Filter -> analyse -> render. The full journal is never re-parsed; only the selected trades are re-analysed. `keepPage` keeps the trade log page (after an edit). */
+function refresh({ keepPage = false } = {}) {
   if (!fullJournal) return;
   try {
     const trades = applyFilters(fullJournal.trades, filters);
@@ -3317,7 +4024,7 @@ function refresh() {
     $('bestTable').innerHTML = tradeTable(a.best);
     $('worstTable').innerHTML = tradeTable(a.worst);
     renderInsights(a, journal);
-    page = 1;
+    if (!keepPage) page = 1;
     renderTradeLog(a);
     renderCharts(a);
   } catch (err) {
@@ -3355,8 +4062,8 @@ function sampleCsv() {
   return rows.join('\n');
 }
 
-const CSV_HEADER = 'Trade No,Symbol,Side,Open Date,Close Date,Entry Price,Exit Price,Qty,Fee,Swap Fees,Net P&L,Entry Chart Video Link,Exit Chart Video Link,Outcome,Entry Setup Score,Risk Management Score,Stop Loss Discipline Score,Exit Management Score,Emotion Control Score,Entry Reason,Exit Reason';
-const CSV_TEMPLATE = `${CSV_HEADER}\n1,XAUUSD,Buy,2026-10-05 09:30:00,2026-10-05 09:52:10,2650,2675.5,0.05,15,-5.5,234.5,,,1,4,5,4,4,4,Broke above resistance and retested,Hit take profit`;
+const CSV_HEADER = 'Trade No,Symbol,Side,Open Date,Close Date,Entry Price,Exit Price,Qty,Fee,Swap Fees,Net P&L,Risk,Entry Chart Video Link,Exit Chart Video Link,Outcome,Entry Setup Score,Risk Management Score,Stop Loss Discipline Score,Exit Management Score,Emotion Control Score,Entry Reason,Exit Reason';
+const CSV_TEMPLATE = `${CSV_HEADER}\n1,XAUUSD,Buy,2026-10-05 09:30:00,2026-10-05 09:52:10,2650,2675.5,0.05,15,-5.5,234.5,100,,,1,4,5,4,4,4,Broke above resistance and retested,Hit take profit`;
 
 function downloadText(filename, text, type) {
   const url = URL.createObjectURL(new Blob([text], { type }));
@@ -3538,6 +4245,7 @@ function wireUi() {
   wireFilters();
   wireRules();
   wireTradeLog();
+  wireTradeModal();
   wireCardPick('disciplineCard', 'discPick', 'discipline', renderDiscipline);
   wireCardPick('outcomeCard', 'ocPick', 'outcome', renderOutcomeCard);
   wireCardPick('dailyDisciplineCard', 'ddDay', 'daily', renderDailyDiscipline);
@@ -3593,5 +4301,5 @@ if (typeof document !== 'undefined') {
   document.addEventListener('DOMContentLoaded', boot);
 }
 if (typeof module !== 'undefined') {
-  module.exports = { parseJournal, parseTradesCsv, analyze, reconcile, buildInsights, parseMoney, formatDayMetrics, applyFilters, defaultFilters, TRADE_COLUMNS, pickColumns, matchTrades, sortTrades, tradeLogRows, pageWindow, tradeRowHtml, tradeFooterHtml, buildCsv, currentTradingDayKey, tradingDayOf, dailyLimitsStatus, dailyLimitsMessage, TRADING_DEFAULTS, parseSetting, sanitizeSettings, rulesSummary, dailyDisciplineSummary };
+  module.exports = { parseJournal, parseTradesCsv, finalizeTrades, cleanUrl, parseOutcome, parseScore, parseRisk, parseReason, parseTradeNo, EDIT_FIELDS, tradeToFields, fieldsToPatch, fieldsToRaw, validateTradeFields, diffFields, sanitizeOverrides, applyEdits, rebuildJournal, parseEditStore, setTradeOverrides, analyze, reconcile, buildInsights, parseMoney, formatDayMetrics, applyFilters, defaultFilters, TRADE_COLUMNS, pickColumns, matchTrades, sortTrades, tradeLogRows, pageWindow, tradeRowHtml, tradeFooterHtml, buildCsv, currentTradingDayKey, tradingDayOf, dailyLimitsStatus, dailyLimitsMessage, TRADING_DEFAULTS, parseSetting, sanitizeSettings, rulesSummary, dailyDisciplineSummary };
 }
