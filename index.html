@@ -26,6 +26,7 @@
     <a href="#streak">Streak</a>
     <a href="#insights">Insights</a>
     <a href="#score">Score</a>
+    <button type="button" id="addTradeBtn" aria-haspopup="dialog" hidden>Add Trade</button>
     <a href="#trades">Trades</a>
   </nav>
   <div class="actions">
@@ -192,6 +193,10 @@
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
           Import trades CSV
         </label>
+        <button type="button" id="startJournal" class="btn btn-lg">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          <span class="start-label">Start Journaling</span>
+        </button>
         <button type="button" id="sampleLoad" class="btn btn-lg ghost">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4l14 8-14 8z"/></svg>
           Explore with sample data
@@ -240,7 +245,7 @@
       <h3 id="onboardTitle">Get started in three steps</h3>
       <p class="progress-text">
         <span class="when-default">Step 1 of 3 · set your rules</span>
-        <span class="when-saved">Rules saved · step 2 of 3 · import your trades</span>
+        <span class="when-saved">Rules saved · step 2 of 3 · import or start journaling</span>
       </p>
     </div>
     <ol class="steps">
@@ -256,11 +261,12 @@
       </li>
       <li class="step-card step-2">
         <span class="step-badge" aria-hidden="true"><b>2</b></span>
-        <h4>Import your trades</h4>
-        <p class="step-desc">Use a broker export with one row per closed trade. Click <strong>Import trades CSV</strong> or drop the file anywhere on this page.</p>
-        <p class="step-note">Nothing is uploaded; the file is read in your browser.</p>
+        <h4>Import your trades or start fresh</h4>
+        <p class="step-desc">Use a broker export with one row per closed trade: click <strong>Import trades CSV</strong> or drop the file anywhere on this page. No file yet? Click <strong>Start Journaling</strong> and add trades one by one.</p>
+        <p class="step-note">Nothing is uploaded; files are read in your browser.</p>
         <div class="step-actions">
           <label class="btn" for="fileInput">Import trades CSV</label>
+          <button type="button" id="startJournalStep" class="btn"><span class="start-label">Start Journaling</span></button>
           <button type="button" id="templateDownload" class="btn ghost">Download CSV template</button>
         </div>
       </li>
@@ -268,7 +274,7 @@
         <span class="step-badge" aria-hidden="true"><b>3</b></span>
         <h4>Review your dashboard</h4>
         <p class="step-desc">Explore KPIs, charts, the calendar, streaks, behavioural insights and your trade log, then filter to any slice of your history.</p>
-        <p class="step-note">No data yet? Try the sample data above.</p>
+        <p class="step-note">No data yet? Start journaling or try the sample data above.</p>
       </li>
     </ol>
   </div>
@@ -315,17 +321,17 @@
     <summary><span class="guide-title">CSV format guide</span><span class="hint">Required and optional columns</span></summary>
   <div class="guide-body table-wrap">
   <table class="tbl cols-table">
-    <caption class="hint">Expected columns (one row per closed trade; headers are matched by name, in any order)</caption>
+    <caption class="hint">Expected columns (one row per closed trade; headers are matched by name, in any order). Only Trade No, Symbol, Side and Qty are required; any other value may be left blank, or the whole column left out. A missing or invalid optional value is treated as unknown, never as 0.</caption>
     <thead><tr><th scope="col">Column</th><th scope="col">Required</th><th scope="col">Example / meaning</th></tr></thead>
     <tbody>
       <tr><td>Trade No</td><td>Yes (unique)</td><td>1 (unique whole number, your actual trade number)</td></tr>
       <tr><td>Symbol</td><td>Yes</td><td>XAUUSD</td></tr>
       <tr><td>Side</td><td>Yes</td><td>Buy / Sell</td></tr>
-      <tr><td>Open Date, Close Date</td><td>Yes</td><td>10/09/2026, 11:00:02 or 2026-10-09 11:00:02</td></tr>
+      <tr><td>Open Date, Close Date</td><td>No</td><td>10/09/2026, 11:00:02 or 2026-10-09 11:00:02. Without an Open date a trade has no trading day and is left out of the day, week, month and calendar views; without both dates it has no hold time or behaviour tags</td></tr>
       <tr><td>Entry Price, Exit Price</td><td>No</td><td>2650 / 2675.5</td></tr>
-      <tr><td>Qty</td><td>Yes</td><td>0.5</td></tr>
-      <tr><td>Fee, Swap Fees</td><td>No</td><td>15 / -5.5</td></tr>
-      <tr><td>Net P&amp;L</td><td>Yes</td><td>234.5 (after fee and swap)</td></tr>
+      <tr><td>Qty</td><td>Yes</td><td>0.5 (a number above 0)</td></tr>
+      <tr><td>Fee, Swap Fees</td><td>No</td><td>15 / -5.5 (blank values are skipped in the cost totals)</td></tr>
+      <tr><td>Net P&amp;L</td><td>No</td><td>234.5 (after fee and swap). A trade without it is counted but left out of every P&amp;L statistic, not treated as break-even</td></tr>
       <tr><td>Risk</td><td>No</td><td>100 (amount risked on the trade, above 0; shown in the Trade Log and used for its Avg R:R as Net P&amp;L ÷ Risk)</td></tr>
       <tr><td>Entry Chart Video Link, Exit Chart Video Link</td><td>No</td><td>https://drive.google.com/file/d/… (http or https link to your entry / exit recording; shown as a link in the Trade Log)</td></tr>
       <tr><td>Outcome</td><td>No</td><td>1 = the trade followed your strategy (take it again), 0 = it did not</td></tr>
@@ -342,11 +348,37 @@
   <!-- Daily accountability card: ignores the filters, so it lives outside #dashboardContent -->
   <section id="dailyLimitsCard" class="daily-limits" data-page="overview" role="region" aria-label="Today's trading limits" hidden></section>
 
-  <!-- Shown instead of the dashboard when the filters match no trades -->
+  <!-- Shown instead of the dashboard when the filters match no trades, or when the journal has none yet (script.js swaps the text) -->
   <section id="filterEmpty" class="empty-state filter-empty" hidden>
-    <h2>No trades match the current filters</h2>
-    <p>Widen or remove a filter to see your data again.</p>
-    <p><button type="button" id="filterEmptyReset" class="btn">Reset all filters</button></p>
+    <h2 id="filterEmptyTitle">No trades match the current filters</h2>
+    <p id="filterEmptyText">Widen or remove a filter to see your data again.</p>
+    <p>
+      <button type="button" id="filterEmptyReset" class="btn">Reset all filters</button>
+      <button type="button" id="filterEmptyAdd" class="btn" hidden>Add your first trade</button>
+    </p>
+  </section>
+
+  <!-- ============================ ADD TRADE ============================
+       A page of its own (#add-trade), outside #dashboardContent so it also works when the filters match no trades. Filled by script.js. -->
+  <section id="add-trade" class="dash-section" data-page="add-trade" aria-labelledby="addTradeTitle">
+    <form id="atForm" class="at-form" novalidate>
+      <header class="section-head">
+        <h2 id="addTradeTitle" class="section-title">Add trade</h2>
+        <p class="section-desc">Fields marked <span class="tm-req" aria-hidden="true">*</span> are required: Symbol, Side and Qty. Everything else is optional and can be left empty. The Trade No is assigned automatically.</p>
+      </header>
+      <div id="atBody" class="at-body"></div>
+      <div class="at-foot">
+        <div id="atConfirm" class="tm-confirm" role="alert" hidden>
+          <span>Discard this trade? Your entries will be lost.</span>
+          <button type="button" id="atConfirmNo" class="btn ghost">Keep editing</button>
+          <button type="button" id="atConfirmYes" class="btn">Discard</button>
+        </div>
+        <div id="atActions" class="at-actions">
+          <button type="button" id="atCancel" class="btn ghost">Cancel</button>
+          <button type="submit" id="atSave" class="btn">Add trade</button>
+        </div>
+      </div>
+    </form>
   </section>
 
 <div id="dashboardContent">
@@ -354,6 +386,7 @@
   <!-- ============================ OVERVIEW ============================ -->
   <section id="overview" class="dash-section" data-page="overview" aria-label="Overview">
     <div id="kpiGrid" class="kpi-grid"></div>
+    <p id="dataNote" class="hint pad" role="note" hidden></p>
   </section>
 
   <!-- ============================ SCORE ============================ -->

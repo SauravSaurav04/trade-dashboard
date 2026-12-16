@@ -5,6 +5,7 @@
      1. LOAD      a trades CSV chosen by the user (file picker, drag & drop, or ?file= over http)
      2. PARSE     broker executions into round-turn trades           (parseTradesCsv; parseJournal reads a journal .md)
                   trade numbers (t.id) come from the CSV "Trade No" column (required, unique); the legacy export is numbered 1..n by trading day, then close time
+                  only Trade No, Symbol, Side and Qty are required; every other field may be blank or invalid and is then unknown (null), never 0
      2b. FILTER   narrow the trade list from the filter bar          (applyFilters)
      3. ANALYSE   compute every statistic from the trade list        (analyze)
      4. INSIGHT   rule-based psychology insights + recommendations   (buildInsights)
@@ -58,13 +59,23 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const mdInline = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/`(.+?)`/g, '<code>$1</code>');
 const stripMd = s => String(s).replace(/\*\*|`/g, '').trim();
 
+// isFinite(null) is true, so unknown (null) values are rejected explicitly instead of showing as $0.00 / 0%.
 const money = (v, signed = false) => {
-  if (!isFinite(v)) return '—';
+  if (v == null || !isFinite(v)) return '—';
   const abs = Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   return `${v < 0 ? '-' : (signed && v > 0 ? '+' : '')}$${abs}`;
 };
-const pct = (v, d = 1) => (isFinite(v) ? (v * 100).toFixed(d) + '%' : '—');
-const ratio = v => (v === Infinity ? '∞' : isFinite(v) ? v.toFixed(2) : '—');
+const pct = (v, d = 1) => (v != null && isFinite(v) ? (v * 100).toFixed(d) + '%' : '—');
+const ratio = v => (v === Infinity ? '∞' : v != null && isFinite(v) ? v.toFixed(2) : '—');
+
+/* Unknown data: Net P&L, the Open date and the Close date may be missing (null). These predicates are the single place that decides
+   which trades take part in P&L statistics, date-grouped views and time-based tags. */
+/** Net P&L is known. Trades without it stay in counts and the Trade Log but never count as break-even. */
+const hasPnl = t => Number.isFinite(t.pnl);
+/** The trading day is known (it comes from the Open date). */
+const hasDay = t => !!t.dateKey;
+/** Both timestamps are known, so hold time, tags and close hour can be derived. */
+const isTimed = t => Number.isFinite(t.openMs) && Number.isFinite(t.closeMs);
 const signClass = v => (v > 0 ? 'pos' : v < 0 ? 'neg' : '');
 const plural = (n, word, many = word + 's') => `${n} ${n === 1 ? word : many}`;
 const countWord = n => ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'][n] || String(n);
@@ -148,6 +159,8 @@ function parseDateText(text) {
 
 const dateKey = d => d.toISOString().slice(0, 10);                       // 2026-10-02
 const dayLabel = d => `${pad2(d.getUTCDate())} ${MONTHS[d.getUTCMonth()]}`; // 02 Oct
+/** Day label of a trade ("02 Oct"), or a dash while its trading day is unknown. */
+const dayText = t => (t.date ? dayLabel(t.date) : '—');
 const weekdayIndex = d => (d.getUTCDay() + 6) % 7;                       // Mon=0 ... Sun=6
 const weekStart = d => new Date(d.getTime() - weekdayIndex(d) * 86400000); // Monday of that week
 
@@ -316,13 +329,20 @@ function splitCsvLine(line) {
   return out.map(c => c.trim());
 }
 
-/** "10/09/2026, 11:00:02" (MM/DD/YYYY) or "2026-10-09 11:00:02" -> epoch ms; read as UTC so the wall-clock time is kept. */
+/** UTC epoch ms of a wall-clock time, or NaN when a part is out of range (month 13, 31 Feb, 25:00 ...) instead of rolling over. */
+function wallClockMs(y, mo, d, h, mi, s) {
+  const ms = Date.UTC(y, mo - 1, d, h, mi, s);
+  const t = new Date(ms);
+  return t.getUTCFullYear() === y && t.getUTCMonth() === mo - 1 && t.getUTCDate() === d && h < 24 && mi < 60 && s < 60 ? ms : NaN;
+}
+
+/** "10/09/2026, 11:00:02" (MM/DD/YYYY) or "2026-10-09 11:00:02" -> epoch ms; read as UTC so the wall-clock time is kept. NaN when unreadable. */
 function parseTradeTime(text) {
   const s = String(text);
   let m = s.match(/(\d{1,2})\/(\d{1,2})\/(\d{4}),?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
-  if (m) return Date.UTC(+m[3], +m[1] - 1, +m[2], +m[4], +m[5], +m[6] || 0);
+  if (m) return wallClockMs(+m[3], +m[1], +m[2], +m[4], +m[5], +m[6] || 0);
   m = s.match(/(\d{4})-(\d{2})-(\d{2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
-  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6] || 0) : NaN;
+  return m ? wallClockMs(+m[1], +m[2], +m[3], +m[4], +m[5], +m[6] || 0) : NaN;
 }
 
 const cents = v => Math.round(v * 100) / 100;
@@ -357,6 +377,7 @@ function pairLegsFifo(legs) {
  * Among equal close times the earliest in trade order wins, matching the original linear scan.
  */
 function previousClosed(byClose, t) {
+  if (!isTimed(t)) return null;
   let lo = 0, hi = byClose.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
@@ -388,11 +409,26 @@ const parseTradeNo = v => { const s = String(v == null ? '' : v).replace(/^\s*#\
 const parseRisk = v => { const n = parseFloat(String(v == null ? '' : v).replace(/[$,\s]/g, '')); return Number.isFinite(n) && n > 0 ? n : null; };
 // Reason text, kept as written; drops the apostrophe csvCell adds to text starting with = + - @ so an export re-imports unchanged.
 const parseReason = v => String(v == null ? '' : v).trim().replace(/^'(?=[=+\-@])/, '');
+const NUMBER_TEXT = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+/** Strict number from text (unlike parseFloat, "12abc" is not a number); NaN when invalid. */
+const strictNumber = v => { const s = String(v == null ? '' : v).trim(); return NUMBER_TEXT.test(s) ? Number(s) : NaN; };
+// Optional CSV number: thousands separators are ignored; blank, text or non-finite is unknown (null), never 0.
+const parseNum = v => { const n = strictNumber(String(v == null ? '' : v).replace(/,/g, '')); return Number.isFinite(n) ? n : null; };
+// Optional CSV date-time: blank or unreadable is unknown (null), never 1970 or "today".
+const parseTime = v => { const ms = parseTradeTime(v == null ? '' : v); return Number.isFinite(ms) ? ms : null; };
+/** Why `symbol` is not acceptable, or '' when it is. */
+function symbolProblem(symbol) {
+  if (!symbol) return 'Symbol is required.';
+  if (/^[=+\-@]/.test(symbol)) return 'Symbol cannot start with = + - or @.';
+  return symbol.length > 32 ? 'Symbol is too long (32 characters at most).' : '';
+}
+/** "buy" / "SELL" -> "Buy" / "Sell"; anything else is null. */
+const parseSide = v => { const s = String(v == null ? '' : v).trim(); return /^(buy|sell)$/i.test(s) ? s[0].toUpperCase() + s.slice(1).toLowerCase() : null; };
 
-/** Trading day (02:30 cut-off) of the opening time: date, dateKey and weekday. */
+/** Trading day (02:30 cut-off) of the opening time: date, dateKey and weekday; all null while the Open date is unknown. */
 function setTradingDay(t) {
-  const date = tradingDayOf(t.openMs);
-  t.date = date; t.dateKey = dateKey(date); t.weekday = weekdayIndex(date);
+  const date = Number.isFinite(t.openMs) ? tradingDayOf(t.openMs) : null;
+  t.date = date; t.dateKey = date ? dateKey(date) : null; t.weekday = date ? weekdayIndex(date) : null;
   return t;
 }
 
@@ -400,6 +436,7 @@ function setTradingDay(t) {
  * Number and order the trades, then derive balance, hold time, behaviour tags, notes and setup from the timestamps.
  * Mutates and returns `trades`. Trade format: "Trade No" is required, a unique positive whole number per trade, and is
  * the trade's id and order; the trading day and total score are re-derived too, so an edited trade can be finalized again.
+ * A trade without both timestamps has no hold time, tags or notes; one without Net P&L has no balance.
  */
 function finalizeTrades(trades, isTradeFormat) {
   // 3. Number and order the trades; balance is the running all-in total.
@@ -418,18 +455,31 @@ function finalizeTrades(trades, isTradeFormat) {
     trades.forEach((t, i) => { t.seq = t.id = i + 1; });
   }
   let balance = 0;
-  trades.forEach(t => { balance = cents(balance + t.pnl); t.balance = balance; });
+  trades.forEach(t => {
+    if (hasPnl(t)) { balance = cents(balance + t.pnl); t.balance = balance; } else t.balance = null;
+  });
 
   // 4. Behaviour tags and notes from the timestamps.
   const closedBySymbol = new Map();
-  trades.forEach(t => { if (!closedBySymbol.has(t.symbol)) closedBySymbol.set(t.symbol, []); closedBySymbol.get(t.symbol).push(t); });
+  trades.forEach(t => {
+    if (!isTimed(t)) return;
+    if (!closedBySymbol.has(t.symbol)) closedBySymbol.set(t.symbol, []);
+    closedBySymbol.get(t.symbol).push(t);
+  });
   closedBySymbol.forEach(list => list.sort((a, b) => a.closeMs - b.closeMs)); // stable: ties keep trade order
   trades.forEach(t => {
+    if (!isTimed(t)) {
+      t.holdMin = null; t.reentryGapMin = null;
+      t.tags = { scalp: false, reentry: false, sizeUp: false, rollover: false, longHold: false };
+      t.notes = '';
+      t.setup = classifySetup(t.tags);
+      return;
+    }
     t.holdMin = (t.closeMs - t.openMs) / 60000;
     // Latest same-symbol trade that had already closed when this one opened.
     const prev = previousClosed(closedBySymbol.get(t.symbol), t);
     const gap = prev ? (t.openMs - prev.closeMs) / 60000 : null;
-    const reentry = !!prev && prev.pnl < 0 && gap <= REENTRY_WINDOW_MIN;
+    const reentry = !!prev && hasPnl(prev) && prev.pnl < 0 && gap <= REENTRY_WINDOW_MIN;
     t.reentryGapMin = reentry ? gap : null;
     t.tags = {
       scalp: t.holdMin <= SCALP_MAX_MIN,
@@ -451,14 +501,43 @@ function finalizeTrades(trades, isTradeFormat) {
 }
 
 const fullDay = d => `${dayLabel(d)} ${d.getUTCFullYear()}`;
-/** "05 Oct 2026 – 12 Oct 2026" for the trades' first and last trading day. */
-const periodOf = trades => (trades.length
-  ? `${fullDay(trades.reduce((m, t) => (t.dateKey < m.dateKey ? t : m)).date)} – ${fullDay(trades.reduce((m, t) => (t.dateKey > m.dateKey ? t : m)).date)}`
-  : '');
-const costHeadline = trades => ({
-  'Total commission paid': money(cents(sum(trades.map(t => t.commission)))),
-  'Total swap paid': money(cents(sum(trades.map(t => t.swap)))),
-});
+/** "05 Oct 2026 – 12 Oct 2026" for the first and last trading day; trades without a trading day are ignored. */
+function periodOf(trades) {
+  const dated = trades.filter(hasDay);
+  if (!dated.length) return '';
+  const first = dated.reduce((m, t) => (t.dateKey < m.dateKey ? t : m));
+  const last = dated.reduce((m, t) => (t.dateKey > m.dateKey ? t : m));
+  return `${fullDay(first.date)} – ${fullDay(last.date)}`;
+}
+/** Cost totals over the trades that have the value; an entry is left out when no trade has it. */
+function costHeadline(trades) {
+  const out = {};
+  [['Total commission paid', 'commission'], ['Total swap paid', 'swap']].forEach(([label, key]) => {
+    const vals = trades.map(t => t[key]).filter(Number.isFinite);
+    if (vals.length) out[label] = money(cents(sum(vals)));
+  });
+  return out;
+}
+
+const TRADE_NO_HEADERS = ['trade no', 'trade #', 'trade id', 'tradeno'];
+const LEGACY_HEADERS = ['profit', 'date/time', 'position id'];
+const REQUIRED_CSV_COLUMNS = [['tradeNo', 'Trade No'], ['sym', 'Symbol'], ['side', 'Side'], ['qty', 'Qty']];
+
+/** Lower-cased header cells of the first non-empty line of a CSV text. */
+const csvHeaderOf = text => splitCsvLine((text.split(/\r?\n/).find(l => l.trim()) || '').replace(/^\uFEFF/, '')).map(h => h.trim().toLowerCase());
+
+/** Does this text look like a trades CSV (any column order) rather than a journal .md? */
+function isTradesCsv(text) {
+  const head = csvHeaderOf(String(text));
+  return head.includes('symbol') || TRADE_NO_HEADERS.some(h => head.includes(h));
+}
+
+/** Throws one error listing the first 5 problem rows ("Row 7: Qty must be a number above 0; ...") when any row has a required field wrong. */
+function assertRequiredFields(problems) {
+  if (!problems.length) return;
+  const shown = problems.slice(0, 5).map(p => `Row ${p.row}: ${p.messages.join(', ')}`);
+  throw new Error(`${shown.join('; ')}${problems.length > 5 ? '; …' : ''}`);
+}
 
 /**
  * Parse a broker export (one row per execution) into the same journal object parseJournal returns.
@@ -468,53 +547,62 @@ const costHeadline = trades => ({
  *   - trades are numbered and ordered by the required, unique "Trade No" column (the legacy export is numbered 1..n
  *     by trading day, then close time)
  *   - notes/tags (scalp, re-entry, size up, rollover, long hold) are derived from the timestamps
+ *   - in the trade format only Trade No, Symbol, Side and Qty are required; any other field that is blank, missing or invalid is unknown (null)
  * A position with no closing leg is still open and is left out.
  */
 function parseTradesCsv(text) {
   const lines = text.split(/\r?\n/).filter(l => l.trim());
   const head = splitCsvLine((lines.shift() || '').replace(/^\uFEFF/, '')).map(h => h.trim().toLowerCase());
   const col = name => head.indexOf(name);
-  // New format: one row per closed trade (Open Date, Close Date, Entry/Exit Price, Fee, Swap Fees, Net P&L).
-  const isTradeFormat = head.includes('open date') && head.includes('close date') && head.includes('net p&l');
+  // Trade format: one row per closed trade, keyed by a Trade No column. The legacy broker export has none of its own.
+  const isTradeFormat = TRADE_NO_HEADERS.some(h => head.includes(h)) || !LEGACY_HEADERS.some(h => head.includes(h));
   const idx = isTradeFormat
-    ? { tradeNo: Math.max(...['trade no', 'trade #', 'trade id', 'tradeno'].map(col)), sym: col('symbol'), side: col('side'), qty: col('qty'), open: col('open date'), close: col('close date'), entry: col('entry price'), exit: col('exit price'), fee: col('fee'), swap: col('swap fees'), net: col('net p&l'), riskAmt: col('risk'), entryVideo: col('entry chart video link'), exitVideo: col('exit chart video link'), outcome: col('outcome'), setup: col('entry setup score'), risk: col('risk management score'), stopLoss: col('stop loss discipline score'),     exit2: col('exit management score'), emotion: col('emotion control score'), entryReason: col('entry reason'), exitReason: col('exit reason') }
+    ? { tradeNo: Math.max(...TRADE_NO_HEADERS.map(col)), sym: col('symbol'), side: col('side'), qty: col('qty'), open: col('open date'), close: col('close date'), entry: col('entry price'), exit: col('exit price'), fee: col('fee'), swap: col('swap fees'), net: col('net p&l'), riskAmt: col('risk'), entryVideo: col('entry chart video link'), exitVideo: col('exit chart video link'), outcome: col('outcome'), setup: col('entry setup score'), risk: col('risk management score'), stopLoss: col('stop loss discipline score'),     exit2: col('exit management score'), emotion: col('emotion control score'), entryReason: col('entry reason'), exitReason: col('exit reason') }
     : { sym: col('symbol'), side: col('side'), qty: col('qty'), profit: col('profit'), swap: col('swap'), time: col('date/time'), comm: col('commission'), pos: col('position id') };
-  const required = isTradeFormat ? [idx.sym, idx.side, idx.qty, idx.open, idx.close, idx.net] : [idx.sym, idx.side, idx.qty, idx.profit, idx.time, idx.pos];
-  if (required.some(i => i < 0)) {
-    throw new Error('CSV needs the columns Symbol, Side, Qty, Open Date, Close Date and Net P&L (or the legacy Symbol, Side, Qty, Profit, Date/Time and Position ID).');
+  if (isTradeFormat) {
+    const missing = REQUIRED_CSV_COLUMNS.filter(([k]) => idx[k] < 0).map(([, name]) => name);
+    if (missing.length) throw new Error(`CSV is missing the required column${missing.length === 1 ? '' : 's'}: ${missing.join(', ')}. Only Trade No, Symbol, Side and Qty are required; every other column is optional.`);
+  } else if ([idx.sym, idx.side, idx.qty, idx.profit, idx.time, idx.pos].some(i => i < 0)) {
+    throw new Error('CSV needs the columns Trade No, Symbol, Side and Qty (or the legacy Symbol, Side, Qty, Profit, Date/Time and Position ID).');
   }
-  if (isTradeFormat && idx.tradeNo < 0) throw new Error('CSV needs a "Trade No" column holding a unique whole number for every trade.');
   const num = (cells, i) => (i >= 0 ? parseFloat(String(cells[i]).replace(/,/g, '')) || 0 : 0);
+  const cell = (cells, i) => (i >= 0 && cells[i] != null ? cells[i] : '');
 
   // 1. Group executions (legs) into positions.
   const allLegs = [];
   const directTrades = []; // new format: already round-turn trades
+  const problems = [];
   lines.forEach((line, n) => {
     const c = splitCsvLine(line);
     if (isTradeFormat) {
-      const openMs = parseTradeTime(c[idx.open]), closeMs = parseTradeTime(c[idx.close]);
-      if (isFinite(openMs) && isFinite(closeMs)) {
-        const sc = k => parseScore(idx[k] >= 0 ? c[idx[k]] : '');
-        const scores = { setup: sc('setup'), risk: sc('risk'), stopLoss: sc('stopLoss'), exit: sc('exit2'), emotion: sc('emotion') };
-        const vals = Object.values(scores);
-        directTrades.push({
-          tradeNo: parseTradeNo(c[idx.tradeNo]), row: n + 1,
-          scores, score: vals.every(v => v !== null) ? sum(vals) : null,
-          symbol: c[idx.sym], side: c[idx.side], qty: num(c, idx.qty), openMs, closeMs,
-          entryPrice: num(c, idx.entry), exitPrice: num(c, idx.exit),
-          commission: -Math.abs(num(c, idx.fee)), // Fee is a positive cost; stored negative like the legacy Commission
-          swap: num(c, idx.swap), pnl: cents(num(c, idx.net)), // Net P&L already includes fee and swap
-          risk: idx.riskAmt >= 0 ? parseRisk(c[idx.riskAmt]) : null,
-          entryVideo: cleanUrl(idx.entryVideo >= 0 ? c[idx.entryVideo] : ''), exitVideo: cleanUrl(idx.exitVideo >= 0 ? c[idx.exitVideo] : ''),
-          outcome: parseOutcome(idx.outcome >= 0 ? c[idx.outcome] : ''),
-          entryReason: parseReason(idx.entryReason >= 0 ? c[idx.entryReason] : ''), exitReason: parseReason(idx.exitReason >= 0 ? c[idx.exitReason] : ''),
-        });
-      }
+      const symbol = String(cell(c, idx.sym)).replace(/\s+/g, ' ').trim(), side = parseSide(cell(c, idx.side)), qty = parseNum(cell(c, idx.qty));
+      const messages = [];
+      if (symbolProblem(symbol)) messages.push(symbolProblem(symbol).replace(/\.$/, ''));
+      if (!side) messages.push('Side must be Buy or Sell');
+      if (!(qty > 0)) messages.push('Qty must be a number above 0');
+      if (messages.length) { problems.push({ row: n + 1, messages }); return; }
+      const sc = k => parseScore(cell(c, idx[k]));
+      const scores = { setup: sc('setup'), risk: sc('risk'), stopLoss: sc('stopLoss'), exit: sc('exit2'), emotion: sc('emotion') };
+      const vals = Object.values(scores);
+      const fee = parseNum(cell(c, idx.fee)), net = parseNum(cell(c, idx.net));
+      directTrades.push({
+        tradeNo: parseTradeNo(cell(c, idx.tradeNo)), row: n + 1,
+        scores, score: vals.every(v => v !== null) ? sum(vals) : null,
+        symbol, side, qty, openMs: parseTime(cell(c, idx.open)), closeMs: parseTime(cell(c, idx.close)),
+        entryPrice: parseNum(cell(c, idx.entry)), exitPrice: parseNum(cell(c, idx.exit)),
+        commission: fee === null ? null : -Math.abs(fee), // Fee is a positive cost; stored negative like the legacy Commission
+        swap: parseNum(cell(c, idx.swap)), pnl: net === null ? null : cents(net), // Net P&L already includes fee and swap
+        risk: parseRisk(cell(c, idx.riskAmt)),
+        entryVideo: cleanUrl(cell(c, idx.entryVideo)), exitVideo: cleanUrl(cell(c, idx.exitVideo)),
+        outcome: parseOutcome(cell(c, idx.outcome)),
+        entryReason: parseReason(cell(c, idx.entryReason)), exitReason: parseReason(cell(c, idx.exitReason)),
+      });
       return;
     }
     const leg = { n, pos: c[idx.pos], symbol: c[idx.sym], side: c[idx.side], qty: num(c, idx.qty), profit: num(c, idx.profit), swap: num(c, idx.swap), commission: num(c, idx.comm), time: parseTradeTime(c[idx.time]) };
     if (isFinite(leg.time)) allLegs.push(leg);
   });
+  assertRequiredFields(problems);
   let positions;
   if (isTradeFormat) {
     positions = [];
@@ -566,18 +654,22 @@ function parseTradesCsv(text) {
    2. ANALYTICS  -  trades  ->  statistics
    ========================================================================== */
 
-/** Core metrics for any subset of trades; reused for overall, per-day, per-symbol, per-setup... */
+/**
+ * Core metrics for any subset of trades; reused for overall, per-day, per-symbol, per-setup...
+ * `n` counts every trade; the P&L statistics (wins, net, win rate, averages) use only the `nPnl` trades that have a Net P&L.
+ */
 function summarize(trades) {
-  const wins = trades.filter(t => t.pnl > 0);
-  const losses = trades.filter(t => t.pnl < 0);
+  const known = trades.filter(hasPnl);
+  const wins = known.filter(t => t.pnl > 0);
+  const losses = known.filter(t => t.pnl < 0);
   const grossWin = sum(wins.map(t => t.pnl));
   const grossLoss = Math.abs(sum(losses.map(t => t.pnl)));
-  const net = sum(trades.map(t => t.pnl));
+  const net = sum(known.map(t => t.pnl));
   return {
-    trades, n: trades.length, wins: wins.length, losses: losses.length,
+    trades, n: trades.length, nPnl: known.length, wins: wins.length, losses: losses.length,
     net, grossWin, grossLoss,
-    winRate: trades.length ? wins.length / trades.length : NaN,
-    avg: trades.length ? net / trades.length : NaN,
+    winRate: known.length ? wins.length / known.length : NaN,
+    avg: known.length ? net / known.length : NaN,
     avgWin: wins.length ? grossWin / wins.length : 0,
     avgLoss: losses.length ? grossLoss / losses.length : 0,
     profitFactor: grossLoss > 0 ? grossWin / grossLoss : (grossWin > 0 ? Infinity : NaN),
@@ -598,9 +690,9 @@ function groupBy(trades, keyFn) {
 /** Close hour on the UTC wall clock, matching how broker times are parsed. */
 const closeHour = t => new Date(t.closeMs).getUTCHours();
 
-/** Hour-of-day table (by close hour) for trades that carry timestamps. */
+/** Hour-of-day table (by close hour) for trades that carry both timestamps and a Net P&L. */
 function hoursOf(trades) {
-  return groupBy(trades, closeHour).map(g => ({ hour: g.key, trades: g.n, pnl: g.net }));
+  return groupBy(trades.filter(t => isTimed(t) && hasPnl(t)), closeHour).map(g => ({ hour: g.key, trades: g.n, pnl: g.net }));
 }
 
 /**
@@ -646,10 +738,14 @@ function analyzeStreaks(trades) {
 /**
  * Master analysis. Equity curve starts at $0 and adds each trade's all-in P&L in order.
  * Drawdown = equity - running peak (peak includes the starting $0).
+ * `trades` keeps every trade (counts, Trade Log); P&L statistics use `pnlTrades`, and the day / week / month views only
+ * the P&L trades that have a trading day.
  */
 function analyze(journal) {
-  const trades = journal.trades;
-  const overall = summarize(trades);
+  const allTrades = journal.trades;
+  const overall = summarize(allTrades);
+  const trades = allTrades.filter(hasPnl);
+  const dated = trades.filter(hasDay);
 
   // --- equity curve & drawdown ---
   const equity = [{ label: 'Start', value: 0, trade: null }];
@@ -670,41 +766,41 @@ function analyze(journal) {
   });
 
   // --- time buckets ---
-  const days = groupBy(trades, t => t.dateKey).sort((a, b) => a.key.localeCompare(b.key));
+  const days = groupBy(dated, t => t.dateKey).sort((a, b) => a.key.localeCompare(b.key));
   days.forEach(d => { d.date = d.trades[0].date; d.label = dayLabel(d.date); });
   // Ending account equity for each trading day = running total of daily net P&L.
   let runningEquity = 0;
   days.forEach(d => { runningEquity += d.net; d.equity = runningEquity; });
 
-  const weeks = groupBy(trades, t => dateKey(weekStart(t.date))).sort((a, b) => a.key.localeCompare(b.key));
+  const weeks = groupBy(dated, t => dateKey(weekStart(t.date))).sort((a, b) => a.key.localeCompare(b.key));
   weeks.forEach(w => {
     const start = weekStart(w.trades[0].date);
     const end = new Date(start.getTime() + 6 * 86400000);
     w.label = `${dayLabel(start)}–${dayLabel(end)}`;
   });
 
-  const months = groupBy(trades, t => t.dateKey.slice(0, 7)).sort((a, b) => a.key.localeCompare(b.key));
+  const months = groupBy(dated, t => t.dateKey.slice(0, 7)).sort((a, b) => a.key.localeCompare(b.key));
   months.forEach(m => { const d = m.trades[0].date; m.label = `${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`; });
 
   // --- weekday performance (Mon..Fri always shown; weekend only if traded) ---
-  const byWeekdayMap = new Map(groupBy(trades, t => t.weekday).map(g => [g.key, g]));
-  const lastWd = maxOf(trades.map(t => t.weekday), 4);
+  const byWeekdayMap = new Map(groupBy(dated, t => t.weekday).map(g => [g.key, g]));
+  const lastWd = maxOf(dated.map(t => t.weekday), 4);
   const weekdays = [];
   for (let i = 0; i <= lastWd; i++) {
     weekdays.push({ label: WEEKDAYS[i], ...(byWeekdayMap.get(i) || summarize([])) });
   }
 
-  // --- other breakdowns ---
-  const bySymbol = groupBy(trades, t => t.symbol).sort((a, b) => b.net - a.net);
-  const bySetup = groupBy(trades, t => t.setup).sort((a, b) => b.net - a.net);
-  const bySide = groupBy(trades, t => t.side).sort((a, b) => b.net - a.net);
+  // --- other breakdowns (counts include trades without a Net P&L; summarize keeps their P&L out) ---
+  const bySymbol = groupBy(allTrades, t => t.symbol).sort((a, b) => b.net - a.net);
+  const bySetup = groupBy(allTrades, t => t.setup).sort((a, b) => b.net - a.net);
+  const bySide = groupBy(allTrades, t => t.side).sort((a, b) => b.net - a.net);
 
   // --- behaviour tags (multi-label) ---
   const tagDefs = [
     ['reentry', 'Re-entry after loss'], ['sizeUp', 'Size increase'], ['scalp', 'Scalp'],
     ['rollover', 'Overnight rollover'], ['longHold', `Long hold (${LONG_HOLD_MIN}+ min)`],
   ];
-  const byTag = tagDefs.map(([k, label]) => ({ key: label, ...summarize(trades.filter(t => t.tags[k])) }));
+  const byTag = tagDefs.map(([k, label]) => ({ key: label, ...summarize(allTrades.filter(t => t.tags[k])) }));
 
   // --- risk / reward ---
   const payoff = overall.avgLoss > 0 ? overall.avgWin / overall.avgLoss : Infinity;
@@ -715,10 +811,12 @@ function analyze(journal) {
   const rValues = trades.map(t => t.pnl / rUnit);
 
   // R histogram with 1R-wide bins.
-  const rMin = Math.floor(minOf(rValues)), rMax = Math.floor(maxOf(rValues));
   const rBins = [];
-  for (let lo = rMin; lo <= rMax; lo++) rBins.push({ lo, hi: lo + 1, count: 0 });
-  rValues.forEach(r => { rBins[Math.floor(r) - rMin].count++; });
+  if (rValues.length) {
+    const rMin = Math.floor(minOf(rValues)), rMax = Math.floor(maxOf(rValues));
+    for (let lo = rMin; lo <= rMax; lo++) rBins.push({ lo, hi: lo + 1, count: 0 });
+    rValues.forEach(r => { rBins[Math.floor(r) - rMin].count++; });
+  }
 
   const sorted = [...trades].sort((a, b) => b.pnl - a.pnl);
   const top2 = sum(sorted.slice(0, 2).map(t => t.pnl));
@@ -751,12 +849,12 @@ function analyze(journal) {
   });
   const calendar = {
     months: calMonths,
-    first: days[0].key, last: days[days.length - 1].key,
-    hasWeekend: trades.some(t => t.weekday >= 5),
+    first: days.length ? days[0].key : null, last: days.length ? days[days.length - 1].key : null,
+    hasWeekend: dated.some(t => t.weekday >= 5),
   };
 
   return {
-    overall, trades, equity, peaks, drawdown, maxDD,
+    overall, trades: allTrades, pnlTrades: trades, equity, peaks, drawdown, maxDD,
     days, weeks, months, weekdays, bySymbol, bySetup, bySide, byTag,
     streaks: analyzeStreaks(trades),
     payoff, breakEvenWR, kelly, rUnit, rValues, rBins,
@@ -765,7 +863,8 @@ function analyze(journal) {
     netExTop2: overall.net - top2, netExTop4: overall.net - top4,
     recovery: maxDD.value < 0 ? overall.net / Math.abs(maxDD.value) : Infinity,
     calendar, hours: journal.hours,
-    avgTradesPerDay: overall.n / days.length,
+    avgTradesPerDay: days.length ? dated.length / days.length : NaN,
+    unknownPnl: allTrades.length - trades.length, undated: allTrades.length - allTrades.filter(hasDay).length,
   };
 }
 
@@ -783,8 +882,8 @@ function reconcile(journal, a) {
   const wl = find('wins');
   const m = wl && wl.match(/(\d+)\s*\/\s*(\d+)/);
   if (m) checks.push({ name: 'Wins / losses', ok: +m[1] === a.overall.wins && +m[2] === a.overall.losses, detail: `${m[1]}/${m[2]} reported / ${a.overall.wins}/${a.overall.losses} computed` });
-  const last = a.trades[a.trades.length - 1];
-  if (last && isFinite(last.balance)) checks.push({ name: 'Final balance', ok: Math.abs(last.balance - a.overall.net) < 0.02, detail: `${money(last.balance)} balance column / ${money(a.overall.net)} computed` });
+  const last = a.pnlTrades[a.pnlTrades.length - 1];
+  if (last && Number.isFinite(last.balance)) checks.push({ name: 'Final balance', ok: Math.abs(last.balance - a.overall.net) < 0.02, detail: `${money(last.balance)} balance column / ${money(a.overall.net)} computed` });
   return {
     checks,
     ok: checks.length > 0 && checks.every(c => c.ok),
@@ -836,7 +935,7 @@ function buildInsights(a, cfg = TRADING_DEFAULTS) {
   // Losses taken beyond that run length are the ones a stop-rule would have avoided.
   const maxLosses = cfg.maxConsecutiveLosses, lossWord = countWord(maxLosses);
   let run = 0;
-  const beyondLimit = a.trades.filter(t => {
+  const beyondLimit = a.pnlTrades.filter(t => {
     run = t.pnl < 0 ? run + 1 : 0;
     return t.pnl < 0 && run > maxLosses;
   });
@@ -944,19 +1043,34 @@ function buildInsights(a, cfg = TRADING_DEFAULTS) {
 
 const $ = id => document.getElementById(id);
 
+/** One quiet line under the KPIs when some trades lack the Net P&L or Open date that the statistics need. */
+function renderDataNote(a) {
+  const n = a.unknownPnl, d = a.undated;
+  const verb = (count, one, many) => (count === 1 ? one : many);
+  const notes = [];
+  if (n) notes.push(`${plural(n, 'trade')} ${verb(n, 'has', 'have')} no Net P&L and ${verb(n, 'is', 'are')} excluded from P&L statistics.`);
+  if (d) notes.push(`${plural(d, 'trade')} ${verb(d, 'has', 'have')} no Open date and ${verb(d, 'is', 'are')} left out of the day, week, month and calendar views.`);
+  const el = $('dataNote');
+  el.textContent = notes.join(' ');
+  el.hidden = !notes.length;
+}
+
 function renderKPIs(a) {
   const o = a.overall, s = a.streaks;
   const bestTrade = a.best[0] && a.best[0].pnl > 0 ? a.best[0] : null;
   const worstTrade = a.worst[0] && a.worst[0].pnl < 0 ? a.worst[0] : null;
-  const tradeRef = t => (t ? `#${t.id} ${t.symbol} · ${dayLabel(t.date)}` : 'No trades');
+  const tradeRef = t => (t ? `#${t.id} ${t.symbol} · ${dayText(t)}` : 'No trades');
+  const known = o.nPnl > 0; // without a single Net P&L the money statistics are unknown, not zero
+  const unknown = value => (known ? value : '—');
+  const noData = 'No Net P&L yet';
   const cards = [
-    { label: 'Activity', value: `${o.n} trades`, cls: 'neutral', sub: `${plural(a.days.length, 'trading day')} · ${a.avgTradesPerDay.toFixed(1)} per day` },
-    { label: 'Net P&L', value: money(o.net, true), cls: signClass(o.net), sub: `${money(o.grossWin)} won / ${money(-o.grossLoss)} lost` },
-    { label: 'Win Rate', value: pct(o.winRate), cls: o.winRate >= a.breakEvenWR ? 'pos' : 'neg', sub: `${o.wins}W / ${o.losses}L of ${o.n} trades` },
-    { label: 'Risk : Reward', value: `1 : ${ratio(a.payoff)}`, cls: 'neutral', sub: `Break-even win rate ${pct(a.breakEvenWR)}` },
-    { label: 'Profit Factor', value: ratio(o.profitFactor), cls: o.profitFactor >= 1 ? 'pos' : 'neg', sub: 'Gross profit ÷ gross loss' },
-    { label: 'Expectancy', value: money(o.avg, true), cls: signClass(o.avg), sub: `per trade · ${a.expectancyR >= 0 ? '+' : ''}${a.expectancyR.toFixed(2)}R` },
-    { label: 'Max Drawdown', value: money(a.maxDD.value), cls: a.maxDD.value < 0 ? 'neg' : '', sub: `Recovery factor ${ratio(a.recovery)}` },
+    { label: 'Activity', value: `${o.n} trades`, cls: 'neutral', sub: a.days.length ? `${plural(a.days.length, 'trading day')} · ${a.avgTradesPerDay.toFixed(1)} per day` : 'No trading days' },
+    { label: 'Net P&L', value: unknown(money(o.net, true)), cls: known ? signClass(o.net) : '', sub: known ? `${money(o.grossWin)} won / ${money(-o.grossLoss)} lost` : noData },
+    { label: 'Win Rate', value: pct(o.winRate), cls: known ? (o.winRate >= a.breakEvenWR ? 'pos' : 'neg') : '', sub: `${o.wins}W / ${o.losses}L of ${o.nPnl} trades` },
+    { label: 'Risk : Reward', value: known ? `1 : ${ratio(a.payoff)}` : '—', cls: 'neutral', sub: known ? `Break-even win rate ${pct(a.breakEvenWR)}` : noData },
+    { label: 'Profit Factor', value: unknown(ratio(o.profitFactor)), cls: known ? (o.profitFactor >= 1 ? 'pos' : 'neg') : '', sub: 'Gross profit ÷ gross loss' },
+    { label: 'Expectancy', value: money(o.avg, true), cls: signClass(o.avg), sub: known ? `per trade · ${a.expectancyR >= 0 ? '+' : ''}${a.expectancyR.toFixed(2)}R` : noData },
+    { label: 'Max Drawdown', value: unknown(money(a.maxDD.value)), cls: a.maxDD.value < 0 ? 'neg' : '', sub: known ? `Recovery factor ${ratio(a.recovery)}` : noData },
     { label: 'Streaks', value: `W${s.maxWin ? s.maxWin.length : 0} / L${s.maxLoss ? s.maxLoss.length : 0}`, cls: 'neutral', sub: 'Longest win / loss streak' },
     { label: 'Best Profit', value: bestTrade ? money(bestTrade.pnl, true) : '—', cls: bestTrade ? 'pos' : '', sub: tradeRef(bestTrade) },
     { label: 'Worst Loss', value: worstTrade ? money(worstTrade.pnl) : '—', cls: worstTrade ? 'neg' : '', sub: tradeRef(worstTrade) },
@@ -992,7 +1106,7 @@ const disciplineTier = ratio => (ratio >= 0.8 ? 'Excellent' : ratio >= 0.6 ? 'Go
    -------------------------------------------------------------------------- */
 const PICK_STRIP_MAX = 30;
 const cardPick = { discipline: 'all', outcome: 'all', daily: 'all' }; // 'all' or the key of the item picked in each card
-const dayTitle = date => `${WEEKDAYS[weekdayIndex(date)]} ${dayLabel(date)} ${date.getUTCFullYear()}`;
+const dayTitle = date => (date ? `${WEEKDAYS[weekdayIndex(date)]} ${dayLabel(date)} ${date.getUTCFullYear()}` : 'No date');
 const tradeTitle = t => `#${t.id} ${t.symbol} ${t.side}`;
 
 /** The picked item of a card, or null for "all" (a stale pick, e.g. after a filter change, falls back to "all"). */
@@ -1201,13 +1315,15 @@ const dailyRiskOf = trades => Math.max(0, -cents(sum(trades.map(t => t.pnl))));
  * any trade opened afterwards breaks the rule. Returns { reached, after } where `after` counts those trades.
  */
 function tradesAfterLossLimit(trades, maxLosses) {
-  const byClose = [...trades].sort((a, b) => a.closeMs - b.closeMs || a.id - b.id);
+  // Trades without both times fall back to Trade No order.
+  const closeGap = (a, b) => (Number.isFinite(a.closeMs) && Number.isFinite(b.closeMs) ? a.closeMs - b.closeMs : 0);
+  const byClose = [...trades].sort((a, b) => closeGap(a, b) || a.id - b.id);
   let run = [];
   for (const t of byClose) {
     run = t.pnl < 0 ? [...run, t] : [];
     if (run.length >= maxLosses) {
       const streak = new Set(run);
-      return { reached: true, after: trades.filter(x => !streak.has(x) && x.openMs >= t.closeMs).length };
+      return { reached: true, after: trades.filter(x => !streak.has(x) && Number.isFinite(x.openMs) && Number.isFinite(t.closeMs) && x.openMs >= t.closeMs).length };
     }
   }
   return { reached: false, after: 0 };
@@ -1473,7 +1589,8 @@ function statRows(rows) {
 
 function renderRiskStats(a, recon) {
   const o = a.overall;
-  const rows = [
+  const known = o.nPnl > 0;
+  const rows = known ? [
     ['Average win', money(o.avgWin), 'pos'],
     ['Average loss', money(-o.avgLoss), 'neg'],
     ['Payoff ratio (avg win ÷ avg loss)', ratio(a.payoff)],
@@ -1481,7 +1598,7 @@ function renderRiskStats(a, recon) {
     ['Actual win rate', pct(o.winRate), o.winRate >= a.breakEvenWR ? 'pos' : 'neg'],
     ['Expectancy (R-multiple)', `${a.expectancyR >= 0 ? '+' : ''}${a.expectancyR.toFixed(2)}R`, signClass(a.expectancyR)],
     ['Kelly fraction', isFinite(a.kelly) ? pct(a.kelly) : '—', signClass(a.kelly)],
-  ];
+  ] : [['Net P&L statistics', 'No trade has a Net P&L yet']];
   if (recon.costs.commission) rows.push(['Commission paid', recon.costs.commission.replace(/\*/g, '')]);
   if (recon.costs.swap) rows.push(['Swap paid', recon.costs.swap.replace(/\*/g, '')]);
   // Only a journal .md carries its own headline numbers to check against; a CSV is the source itself.
@@ -1508,7 +1625,7 @@ function renderStreakStats(a) {
     ['P(win) after a loss', `${pct(s.pWinAfterLoss, 0)} (n=${s.nAfterLoss})`],
   ]);
   // One coloured chip per trade, so streaks are visible at a glance.
-  $('streakStrip').innerHTML = a.trades.map(t => {
+  $('streakStrip').innerHTML = a.pnlTrades.map(t => {
     const c = t.pnl > 0 ? 'w' : t.pnl < 0 ? 'l' : 'b';
     return `<span class="chip ${c}" title="#${t.id} ${esc(t.symbol)} ${esc(t.side)} ${money(t.pnl, true)}">${t.id}</span>`;
   }).join('');
@@ -1541,6 +1658,20 @@ function formatDayMetrics(d) {
  */
 function renderCalendar(a) {
   const cal = a.calendar;
+  if (!cal.months.length) {
+    // No trade has both an Open date (trading day) and a Net P&L: nothing to colour.
+    calMonthKey = null; calDayKey = null;
+    $('calGrid').style.setProperty('--cal-cols', 1);
+    $('calGrid').innerHTML = '<p class="hint" style="grid-column:1/-1">No trading days to show. A trade needs an Open date and a Net P&amp;L to appear here.</p>';
+    $('calTitle').textContent = '—';
+    $('calSummary').innerHTML = '';
+    ['calPrev', 'calNext', 'calLatest'].forEach(id => { $(id).disabled = true; });
+    $('calDetail').hidden = true;
+    $('calDetail').innerHTML = '';
+    updateCalendarHint();
+    return;
+  }
+  $('calLatest').disabled = false;
   let mi = cal.months.findIndex(m => m.key === calMonthKey);
   if (mi < 0) mi = cal.months.length - 1;
   const m = cal.months[mi];
@@ -1720,7 +1851,7 @@ function tradeTable(list) {
   return `<table class="tbl"><thead><tr>
       <th>#</th><th>Date</th><th>Symbol</th><th>Side</th><th class="r">Qty</th><th class="r">P&L</th><th>Notes</th>
     </tr></thead><tbody>${list.map(t => `<tr>
-      <td>${t.id}</td><td>${dayLabel(t.date)}</td><td>${esc(t.symbol)}</td><td>${esc(t.side)}</td><td class="r">${t.qty}</td>
+      <td>${t.id}</td><td>${dayText(t)}</td><td>${esc(t.symbol)}</td><td>${esc(t.side)}</td><td class="r">${t.qty}</td>
       <td class="r ${signClass(t.pnl)}"><strong>${money(t.pnl, true)}</strong></td><td class="note">${esc(t.notes || '—')}</td></tr>`).join('')}</tbody></table>`;
 }
 
@@ -1809,12 +1940,15 @@ const baseOpts = (extra = {}) => ({ responsive: true, maintainAspectRatio: false
  */
 function dayRuns(trades, offset = 0) {
   const runs = [];
+  let broken = false; // a trade without a trading day splits the runs around it
   trades.forEach((t, i) => {
+    if (!t.dateKey) { broken = true; return; }
     const last = runs[runs.length - 1];
-    if (last && last.key === t.dateKey) last.end = i + offset;
+    if (last && last.key === t.dateKey && !broken) last.end = i + offset;
     else runs.push({ key: t.dateKey, label: `${WEEKDAYS[t.weekday]}, ${dayLabel(t.date)}`, start: i + offset, end: i + offset });
+    broken = false;
   });
-  if (offset && runs.length) runs[0].start = 0; // the leading "Start" point joins day 1
+  if (offset && runs.length && runs[0].start === offset) runs[0].start = 0; // the leading "Start" point joins day 1
   return runs;
 }
 
@@ -1853,6 +1987,7 @@ const dayBandsPlugin = {
 
 /** Generic P&L bar chart used for daily / weekly / monthly (and the group breakdowns). */
 function pnlBar(id, groups, { horizontal = false } = {}) {
+  groups = groups.filter(g => g.nPnl !== 0); // a group whose trades all lack a Net P&L has nothing to plot
   const values = groups.map(g => g.net);
   drawChart(id, {
     type: 'bar',
@@ -1907,10 +2042,10 @@ function renderEquityChart(a, type) {
       interaction: { mode: 'index', intersect: false },
       plugins: {
         legend: { position: 'top', align: 'end' },
-        dayBands: { runs: dayRuns(a.trades, 1) },
+        dayBands: { runs: dayRuns(a.pnlTrades, 1) },
         tooltip: {
           callbacks: {
-            title: items => { const t = a.equity[items[0].dataIndex].trade; return t ? `Trade #${t.id} · ${t.symbol} ${t.side} ${t.qty} · ${dayLabel(t.date)}` : 'Start'; },
+            title: items => { const t = a.equity[items[0].dataIndex].trade; return t ? `Trade #${t.id} · ${t.symbol} ${t.side} ${t.qty} · ${dayText(t)}` : 'Start'; },
             label: ctx => `${ctx.dataset.label}: ${money(ctx.parsed.y, true)}`,
             afterBody: items => { const t = a.equity[items[0].dataIndex].trade; return t ? [`Trade P&L: ${money(t.pnl, true)}`, t.notes ? `Note: ${t.notes}` : ''] : []; },
           },
@@ -1926,7 +2061,7 @@ function renderEquityChart(a, type) {
  * The dashed line is the average P&L per trade (expectancy).
  */
 function renderPnlCurveChart(a, type) {
-  const trades = a.trades;
+  const trades = a.pnlTrades;
   const values = trades.map(t => t.pnl);
   const pnlDataset = type === 'bar'
     ? { type: 'bar', label: 'Trade P&L', data: values, backgroundColor: signColors(values), borderRadius: 2, maxBarThickness: 28, order: 2 }
@@ -1954,7 +2089,7 @@ function renderPnlCurveChart(a, type) {
         dayBands: { runs: dayRuns(trades) },
         tooltip: {
           callbacks: {
-            title: items => { const t = trades[items[0].dataIndex]; return `Trade #${t.id} · ${t.symbol} ${t.side} ${t.qty} · ${dayLabel(t.date)}`; },
+            title: items => { const t = trades[items[0].dataIndex]; return `Trade #${t.id} · ${t.symbol} ${t.side} ${t.qty} · ${dayText(t)}`; },
             label: ctx => `${ctx.dataset.label}: ${money(ctx.parsed.y, true)}`,
             afterBody: items => {
               const i = items[0].dataIndex; // equity[0] is the "Start" point, so trade i maps to equity[i + 1]
@@ -1990,11 +2125,11 @@ function renderCharts(a) {
 function labelCharts(a) {
   const o = a.overall, last = a.equity[a.equity.length - 1].value;
   const labels = {
-    equityChart: `Equity curve over ${plural(o.n, 'trade')}, ending at ${money(last, true)}`,
+    equityChart: `Equity curve over ${plural(o.nPnl, 'trade')}, ending at ${money(last, true)}`,
     drawdownChart: `Drawdown chart, maximum drawdown ${money(a.maxDD.value)}`,
     pnlCurveChart: `P&L per trade, ${plural(o.wins, 'win')} and ${plural(o.losses, 'loss', 'losses')}, average ${money(o.avg, true)}`,
     periodChart: `Net P&L by ${periodType} period, ${plural(PERIODS[periodType](a).length, 'period')}`,
-    outcomeChart: `Outcome mix: ${o.wins} wins, ${o.losses} losses, ${o.n - o.wins - o.losses} breakeven`,
+    outcomeChart: `Outcome mix: ${o.wins} wins, ${o.losses} losses, ${o.nPnl - o.wins - o.losses} breakeven`,
     rChart: `R-multiple distribution, expectancy ${a.expectancyR.toFixed(2)}R`,
     rrChart: `Average win ${money(o.avgWin)}, average loss ${money(-o.avgLoss)}`,
     streakChart: `Streak timeline, longest win streak ${a.streaks.maxWin ? a.streaks.maxWin.length : 0}, longest loss streak ${a.streaks.maxLoss ? a.streaks.maxLoss.length : 0}`,
@@ -2030,7 +2165,7 @@ function renderPeriodChart(a, period) {
 
 function renderOutcomeChart(a) {
   const o = a.overall;
-  const breakeven = o.n - o.wins - o.losses;
+  const breakeven = o.nPnl - o.wins - o.losses;
   drawChart('outcomeChart', {
     type: 'doughnut',
     data: { labels: ['Wins', 'Losses', 'Breakeven'], datasets: [{ data: [o.wins, o.losses, breakeven], backgroundColor: [C.green, C.red, C.grey], borderColor: C.panel, borderWidth: 3 }] },
@@ -2038,7 +2173,7 @@ function renderOutcomeChart(a) {
       cutout: '68%',
       plugins: {
         legend: { position: 'bottom' },
-        tooltip: { callbacks: { label: ctx => `${ctx.label}: ${ctx.parsed} (${pct(ctx.parsed / o.n, 1)})` } },
+        tooltip: { callbacks: { label: ctx => `${ctx.label}: ${ctx.parsed} (${pct(ctx.parsed / o.nPnl, 1)})` } },
       },
     }),
   });
@@ -2190,7 +2325,7 @@ const dateRange = f => (f.from && f.to && f.from > f.to ? [f.to, f.from] : [f.fr
 const within = (v, lo, hi) => (lo == null || v >= lo) && (hi == null || v <= hi);
 const hasRange = (lo, hi) => lo != null || hi != null;
 
-/** Trades that pass every active filter: AND across filter types, OR within a multi-select. */
+/** Trades that pass every active filter: AND across filter types, OR within a multi-select. A trade missing the value a filter reads is excluded only while that filter is active. */
 function applyFilters(trades, f) {
   const [from, to] = dateRange(f);
   const symbols = new Set(f.symbols), setups = new Set(f.setups), weekdays = new Set(f.weekdays);
@@ -2200,6 +2335,7 @@ function applyFilters(trades, f) {
   const pnlOn = hasRange(f.pnlMin, f.pnlMax);
 
   return trades.filter(t => {
+    if ((from || to) && !hasDay(t)) return false;
     if (from && t.dateKey < from) return false;
     if (to && t.dateKey > to) return false;
     if (symbols.size && !symbols.has(t.symbol)) return false;
@@ -2216,13 +2352,13 @@ function applyFilters(trades, f) {
     if (setups.size && !setups.has(t.setup)) return false;
     if (f.tags.length && !f.tags.some(k => t.tags && t.tags[k])) return false;
     if (holdOn && !(Number.isFinite(t.holdMin) && within(t.holdMin, f.holdMin, f.holdMax))) return false;
-    if (pnlOn && !within(t.pnl, f.pnlMin, f.pnlMax)) return false;
+    if (pnlOn && !(hasPnl(t) && within(t.pnl, f.pnlMin, f.pnlMax))) return false;
     return true;
   });
 }
 
-/** Hour and hold-time filters need real open/close timestamps, which a journal .md does not have. */
-const hasTimestamps = trades => trades.length > 0 && trades.every(t => Number.isFinite(t.openMs) && Number.isFinite(t.closeMs));
+/** Hour and hold-time filters need real open/close timestamps, which a journal .md does not have; one trade with a time is enough. */
+const hasTimestamps = trades => trades.some(t => Number.isFinite(t.openMs) || Number.isFinite(t.closeMs));
 
 function countOptions(trades, key) {
   const counts = new Map();
@@ -2237,15 +2373,16 @@ function buildFilterContext(journal) {
     symbols: countOptions(trades, 'symbol'),
     setups: countOptions(trades, 'setup'),
     hasTimes: hasTimestamps(trades),
-    latest: trades.reduce((max, t) => (t.dateKey > max ? t.dateKey : max), ''),
+    latest: trades.reduce((max, t) => (t.dateKey && t.dateKey > max ? t.dateKey : max), ''),
   };
 }
 
 const addDays = (key, n) => dateKey(new Date(Date.parse(`${key}T00:00:00Z`) + n * 86400000));
 const monthStart = key => `${key.slice(0, 7)}-01`;
 
-/** Date presets are relative to the latest trading day in the file, not today. */
+/** Date presets are relative to the latest trading day in the file, not today; without any trading day they select nothing. */
 function presetRange(name, latest) {
+  if (!latest) return { from: '', to: '' };
   switch (name) {
     case 'last7': return { from: addDays(latest, -6), to: '' };
     case 'last30': return { from: addDays(latest, -29), to: '' };
@@ -2334,13 +2471,15 @@ function filtersFromQuery(params, ctx) {
   return f;
 }
 
-/** Commission / swap totals for the filtered trades (the journal headline only covers the whole file). */
+/** Commission / swap totals for the filtered trades (the journal headline only covers the whole file); trades without the value are skipped, and a total is null when no trade has it. */
 let lastCostsFor = null, lastCosts = null; // the footer asks twice per render with the same array
 function costsOf(trades) {
   if (trades === lastCostsFor) return lastCosts;
-  lastCosts = trades.every(t => Number.isFinite(t.commission) && Number.isFinite(t.swap))
-    ? { commission: money(cents(sum(trades.map(t => t.commission)))), swap: money(cents(sum(trades.map(t => t.swap)))) }
-    : { commission: null, swap: null };
+  const total = key => {
+    const vals = trades.map(t => t[key]).filter(Number.isFinite);
+    return vals.length ? money(cents(sum(vals))) : null;
+  };
+  lastCosts = { commission: total('commission'), swap: total('swap') };
   lastCostsFor = trades;
   return lastCosts;
 }
@@ -2689,7 +2828,7 @@ const TRADE_COLUMNS = [
     key: 'id', label: 'Trade No', type: 'number', visible: true, locked: true, get: t => t.id, text: t => String(t.id),
     html: t => esc(String(t.id)) + (t.edited ? '<span class="edit-dot" role="img" aria-label="Edited" title="Edited: differs from the CSV file"></span>' : ''),
   },
-  { key: 'date', label: 'Date', type: 'number', visible: true, get: t => t.date.getTime(), text: t => `${WEEKDAYS[t.weekday]} ${dayLabel(t.date)}` },
+  { key: 'date', label: 'Date', type: 'number', visible: true, get: t => (t.date ? t.date.getTime() : null), text: t => (t.date ? `${WEEKDAYS[t.weekday]} ${dayLabel(t.date)}` : DASH) },
   { key: 'symbol', label: 'Symbol', type: 'text', visible: true, get: t => t.symbol, text: t => String(t.symbol) },
   {
     key: 'side', label: 'Side', type: 'text', visible: true, get: t => t.side, text: t => String(t.side),
@@ -2715,9 +2854,12 @@ const TRADE_COLUMNS = [
     },
   },
   {
-    key: 'pnl', label: 'Net P&L', type: 'number', align: 'r', visible: true, locked: true, get: t => t.pnl, text: t => money(t.pnl, true),
-    cls: t => signClass(t.pnl),
-    total: rows => { const net = summarize(rows).net; return [money(net, true), signClass(net)]; },
+    key: 'pnl', label: 'Net P&L', type: 'number', align: 'r', visible: true, locked: true, get: t => (hasPnl(t) ? t.pnl : null), text: t => moneyOrDash(t.pnl, true),
+    cls: t => (hasPnl(t) ? signClass(t.pnl) : ''),
+    total: rows => {
+      const s = summarize(rows);
+      return s.nPnl ? [money(s.net, true), signClass(s.net)] : [DASH, ''];
+    },
   },
   {
     key: 'cum', label: 'Equity', type: 'number', align: 'r', visible: false, get: cumOf, text: (t, st) => moneyOrDash(cumOf(t, st), true),
@@ -2846,9 +2988,10 @@ function tradeLogHtml(pageRows, rows, st) {
   // Rows of the same trading day share a shade; it flips whenever the day changes in the displayed order.
   let band = 0, prevDay = null;
   const rowHtml = t => {
-    const start = prevDay !== null && t.dateKey !== prevDay;
+    const day = t.dateKey || '';
+    const start = prevDay !== null && day !== prevDay;
     if (start) band ^= 1;
-    prevDay = t.dateKey;
+    prevDay = day;
     return tradeRowHtml(t, cols, st, { band, start });
   };
   const body = pageRows.length
@@ -2955,7 +3098,7 @@ let pageSize = savedPageSize(); // 0 = all
 const cumulativeCache = new WeakMap();
 /** Running equity of the filtered set, so the column agrees with the Equity Curve. */
 function cumulativeMap(a) {
-  if (!cumulativeCache.has(a)) cumulativeCache.set(a, new Map(a.trades.map((t, i) => [t, a.equity[i + 1].value])));
+  if (!cumulativeCache.has(a)) cumulativeCache.set(a, new Map(a.pnlTrades.map((t, i) => [t, a.equity[i + 1].value])));
   return cumulativeCache.get(a);
 }
 
@@ -3014,14 +3157,17 @@ function resetTradeLog() {
 
 /** What the loaded trades support: times and costs (a journal .md has neither) and scores. */
 function readTradeCaps() {
-  return { times: filterCtx.hasTimes, costs: costsOf(fullJournal.trades).commission !== null, scores: fullJournal.trades.some(hasScore) };
+  const costs = costsOf(fullJournal.trades);
+  return { times: filterCtx.hasTimes, costs: costs.commission !== null || costs.swap !== null, scores: fullJournal.trades.some(hasScore) };
 }
 
 function exportTradeCsv() {
   if (!currentAnalytics) return;
   const st = tradeLogState(currentAnalytics);
   const base = sourceName.replace(/\.[^./\\]*$/, '').replace(/[\\/:*?"<>|]/g, '_').trim() || 'trades';
-  downloadText(`${base}_updated.csv`, '\uFEFF' + buildCsv(tradeLogRows(currentAnalytics.trades, st)), 'text/csv;charset=utf-8');
+  // Same rows as the table, but the file lists them oldest first (Trade No ascending); sorts a copy.
+  const rows = [...tradeLogRows(currentAnalytics.trades, st)].sort((x, y) => x.id - y.id || x.seq - y.seq);
+  downloadText(`${base}_updated.csv`, '\uFEFF' + buildCsv(rows), 'text/csv;charset=utf-8');
 }
 
 /**
@@ -3142,18 +3288,16 @@ const scoreField = key => `${key}Score`;
 const EDIT_FIELDS = ['symbol', 'side', 'openMs', 'closeMs', 'entryPrice', 'exitPrice', 'qty', 'fee', 'swap', 'pnl', 'risk', 'outcome',
   ...SCORE_LABELS.map(([k]) => scoreField(k)), 'entryVideo', 'exitVideo', 'entryReason', 'exitReason'];
 
-const NUMBER_TEXT = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
-/** Strict number from form text (unlike parseFloat, "12abc" is not a number); NaN when invalid. */
-const strictNumber = v => { const s = String(v == null ? '' : v).trim(); return NUMBER_TEXT.test(s) ? Number(s) : NaN; };
 const isoSeconds = ms => new Date(ms).toISOString().slice(0, 19); // wall-clock UTC, the value of a datetime-local input
 const precise = n => Number(n.toPrecision(12)); // the precision csvNum keeps on export
 
 function tradeToFields(t) {
   const s = t.scores || {};
+  const known = v => (Number.isFinite(v) ? v : null); // unknown stays null; it never turns into 0
   const f = {
-    symbol: String(t.symbol), side: String(t.side), openMs: t.openMs, closeMs: t.closeMs,
-    entryPrice: t.entryPrice, exitPrice: t.exitPrice, qty: t.qty,
-    fee: Math.abs(t.commission), swap: t.swap, pnl: t.pnl,
+    symbol: String(t.symbol), side: String(t.side), openMs: known(t.openMs), closeMs: known(t.closeMs),
+    entryPrice: known(t.entryPrice), exitPrice: known(t.exitPrice), qty: t.qty,
+    fee: Number.isFinite(t.commission) ? Math.abs(t.commission) : null, swap: known(t.swap), pnl: known(t.pnl),
     risk: Number.isFinite(t.risk) ? t.risk : null,
     outcome: t.outcome === 0 || t.outcome === 1 ? t.outcome : null,
     entryVideo: t.entryVideo || '', exitVideo: t.exitVideo || '', entryReason: t.entryReason || '', exitReason: t.exitReason || '',
@@ -3169,7 +3313,7 @@ function fieldsToPatch(f) {
   return {
     symbol: f.symbol, side: f.side, openMs: f.openMs, closeMs: f.closeMs,
     entryPrice: f.entryPrice, exitPrice: f.exitPrice, qty: f.qty,
-    commission: -Math.abs(f.fee), swap: f.swap, pnl: f.pnl, risk: f.risk, outcome: f.outcome, scores,
+    commission: Number.isFinite(f.fee) ? -Math.abs(f.fee) : null, swap: f.swap, pnl: f.pnl, risk: f.risk, outcome: f.outcome, scores,
     entryVideo: f.entryVideo, exitVideo: f.exitVideo, entryReason: f.entryReason, exitReason: f.exitReason,
   };
 }
@@ -3195,24 +3339,25 @@ function validateTradeFields(raw, base = {}) {
   const fail = (k, msg) => { errors[k] = msg; };
 
   const symbol = val('symbol').replace(/\s+/g, ' ').trim();
-  if (!symbol) fail('symbol', 'Symbol is required.');
-  else if (/^[=+\-@]/.test(symbol)) fail('symbol', 'Symbol cannot start with = + - or @.');
-  else if (symbol.length > 32) fail('symbol', 'Symbol is too long (32 characters at most).');
+  if (symbolProblem(symbol)) fail('symbol', symbolProblem(symbol));
   else f.symbol = symbol;
 
   const side = val('side').trim();
-  if (/^(buy|sell)$/i.test(side)) f.side = side[0].toUpperCase() + side.slice(1).toLowerCase();
+  if (parseSide(side)) f.side = parseSide(side);
   else if (side && side === base.side) f.side = side;
   else fail('side', 'Choose Buy or Sell.');
 
   ['openMs', 'closeMs'].forEach(k => {
     const s = val(k).trim();
+    if (s === '') { f[k] = null; return; }
     const ms = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?$/.test(s) ? parseTradeTime(s) : NaN;
     if (Number.isFinite(ms) && isoDay(ms) === s.slice(0, 10)) f[k] = ms;
-    else fail(k, s ? 'Enter a valid date and time.' : 'Date and time are required.');
+    else fail(k, 'Enter a valid date and time, or leave empty.');
   });
+  // Only comparable when both are known.
   if (Number.isFinite(f.openMs) && Number.isFinite(f.closeMs) && f.closeMs < f.openMs) fail('closeMs', 'Close must be at or after Open.');
 
+  // `blank` is what an empty field stores; without it the field is required.
   const num = (k, label, { gt, ge, blank } = {}) => {
     const s = val(k).trim();
     if (s === '') { if (blank === undefined) fail(k, `${label} is required.`); else f[k] = blank; return; }
@@ -3222,12 +3367,12 @@ function validateTradeFields(raw, base = {}) {
     else if (gt !== undefined && n <= gt) fail(k, `Must be more than ${gt}.`);
     else f[k] = n;
   };
-  num('entryPrice', 'Entry price', { ge: 0 });
-  num('exitPrice', 'Exit price', { ge: 0 });
+  num('entryPrice', 'Entry price', { ge: 0, blank: null });
+  num('exitPrice', 'Exit price', { ge: 0, blank: null });
   num('qty', 'Qty', { gt: 0 });
-  num('fee', 'Fee', { ge: 0 });
-  num('swap', 'Swap', { blank: 0 });
-  num('pnl', 'Net P&L');
+  num('fee', 'Fee', { ge: 0, blank: null });
+  num('swap', 'Swap', { blank: null });
+  num('pnl', 'Net P&L', { blank: null });
   if (Number.isFinite(f.pnl)) f.pnl = cents(f.pnl);
 
   const riskText = val('risk').trim();
@@ -3369,14 +3514,79 @@ let tradeEditable = false;      // only trade-format CSVs carry editable fields
 let tradeOriginals = new Map(); // Trade No -> fields as read from the file ("Reset to original", "edited" detection)
 let tradeEdits = emptyEditStore();
 
-/** Called by loadFile before the filter context is built: snapshot the file's values, then apply this file's saved edits. */
+const STORE_ADDED_TRADES = 'tj.addedTrades', ADDED_TRADES_VERSION = 1;
+const emptyAddedStore = () => ({ version: ADDED_TRADES_VERSION, files: Object.create(null) });
+let tradeAdded = emptyAddedStore();
+
+/** { version, files: { "<file name>": [ { tradeNo, ...fields } ] } }; corrupt or unknown data reads as empty. */
+function parseAddedStore(text) {
+  const store = emptyAddedStore();
+  try {
+    const data = JSON.parse(text);
+    if (!data || data.version !== ADDED_TRADES_VERSION || !data.files || typeof data.files !== 'object') return store;
+    Object.entries(data.files).forEach(([name, list]) => {
+      if (!Array.isArray(list)) return;
+      const clean = list.filter(t => t && typeof t === 'object' && !Array.isArray(t));
+      if (clean.length) store.files[name] = clean;
+    });
+  } catch (err) { /* corrupt JSON: start empty */ }
+  return store;
+}
+
+/** True when the added trades were written and read back (localStorage can be missing, blocked or full). */
+function saveAdded(store) {
+  try {
+    const json = JSON.stringify(store);
+    localStorage.setItem(STORE_ADDED_TRADES, json);
+    return localStorage.getItem(STORE_ADDED_TRADES) === json;
+  } catch (err) {
+    return false;
+  }
+}
+
+/** Trade No for a new trade: one more than the highest number in the whole file (not just the filtered rows). */
+const nextTradeNo = () => (fullJournal ? fullJournal.trades.reduce((m, t) => Math.max(m, t.tradeNo), 0) + 1 : 1);
+
+/** Re-add the trades saved for this file; invalid ones and Trade Nos the file already has are dropped. The caller re-finalizes. Returns how many were added. */
+function applyAddedTrades(journal, stored) {
+  if (!Array.isArray(stored)) return 0;
+  const taken = new Set(journal.trades.map(t => t.tradeNo));
+  let n = 0;
+  stored.forEach(s => {
+    const no = s.tradeNo;
+    if (!Number.isSafeInteger(no) || no < 1 || taken.has(no)) return;
+    const { ok, fields } = validateTradeFields(fieldsToRaw(s));
+    if (!ok) return;
+    taken.add(no);
+    journal.trades.push({ tradeNo: no, row: journal.trades.length + 1, ...fieldsToPatch(fields) });
+    n++;
+  });
+  return n;
+}
+
+/** Called by loadFile before the filter context is built: add this file's saved trades, snapshot the file's values, then apply this file's saved edits. */
 function prepareTradeEdits(journal, name) {
   tradeEditable = journal.trades.every(t => Number.isInteger(t.tradeNo));
   tradeOriginals = new Map();
   if (!tradeEditable) return;
+  tradeAdded = parseAddedStore(storeGet(STORE_ADDED_TRADES));
+  if (applyAddedTrades(journal, tradeAdded.files[name])) rebuildJournal(journal);
   journal.trades.forEach(t => tradeOriginals.set(t.id, tradeToFields(t)));
   tradeEdits = loadEdits();
   if (applyEdits(journal.trades, tradeEdits.files[name])) rebuildJournal(journal);
+}
+
+/** Rebuild everything that depends on the trade list or values after rebuildJournal, keeping the scroll position. */
+function renderAfterTradeChange() {
+  filterCtx = buildFilterContext(fullJournal);
+  tradeCaps = readTradeCaps();
+  renderMultiOptions();
+  applyCapabilities();
+  const scrollY = window.scrollY, box = $('tradeLogTable'), boxLeft = box.scrollLeft, boxTop = box.scrollTop;
+  renderDailyLimits();
+  refresh({ keepPage: true });
+  window.scrollTo({ top: scrollY, behavior: 'instant' });
+  box.scrollLeft = boxLeft; box.scrollTop = boxTop;
 }
 
 /** Set every editable field of trade `id`, persist the differences from the file, and re-render the dashboard in place. */
@@ -3392,17 +3602,31 @@ function commitTradeEdit(id, fields) {
   const persisted = saveEdits(tradeEdits);
 
   rebuildJournal(fullJournal);
-  filterCtx = buildFilterContext(fullJournal);
-  tradeCaps = readTradeCaps();
-  renderMultiOptions();
-  applyCapabilities();
-  const scrollY = window.scrollY, box = $('tradeLogTable'), boxLeft = box.scrollLeft, boxTop = box.scrollTop;
-  renderDailyLimits();
-  refresh({ keepPage: true });
-  window.scrollTo({ top: scrollY, behavior: 'instant' });
-  box.scrollLeft = boxLeft; box.scrollTop = boxTop;
+  renderAfterTradeChange();
   return { persisted, hidden: applyFilters([trade], filters).length === 0 };
 }
+
+/** Add a validated trade under a fresh Trade No, remember it for this file and re-render. Throws (journal unchanged) if the trade cannot be added. */
+function addTrade(fields) {
+  if (!fullJournal || !tradeEditable) throw new Error('Open a journal first.');
+  const tradeNo = nextTradeNo();
+  if (!Number.isSafeInteger(tradeNo) || fullJournal.trades.some(t => t.tradeNo === tradeNo)) throw new Error('Could not assign a Trade No.');
+  const before = fullJournal.trades;
+  const trade = { tradeNo, row: before.length + 1, ...fieldsToPatch(fields) };
+  fullJournal.trades = [...before, trade];
+  try {
+    rebuildJournal(fullJournal);
+  } catch (err) {
+    fullJournal.trades = before;
+    throw err;
+  }
+  tradeOriginals.set(tradeNo, tradeToFields(trade));
+  (tradeAdded.files[sourceName] || (tradeAdded.files[sourceName] = [])).push({ tradeNo, ...tradeToFields(trade) });
+  const persisted = saveAdded(tradeAdded);
+  renderAfterTradeChange();
+  return { tradeNo, persisted, hidden: applyFilters([trade], filters).length === 0 };
+}
+
 
 let toastTimer = 0;
 function showToast(msg) {
@@ -3415,8 +3639,10 @@ function showToast(msg) {
 
 /* ---- modal ---- */
 
-const MISSING_KEYS = ['entryPrice', 'exitPrice', 'qty', 'risk', 'outcome', ...SCORE_LABELS.map(([k]) => scoreField(k)), 'entryVideo', 'exitVideo', 'entryReason', 'exitReason'];
-const isRawMissing = (key, text) => { const v = String(text).trim(); return ['entryPrice', 'exitPrice', 'qty'].includes(key) ? !(Number(v) > 0) : v === ''; };
+const SYMBOL_PRESETS = ['US30', 'NDX100', 'SP500', 'XAUUSD', 'BTCUSD', 'USDCAD', 'USDJPY', 'USDCHF', 'AUDUSD', 'EURUSD', 'GBPUSD']; // Add Trade shortcuts
+const REQUIRED_KEYS = ['symbol', 'side', 'qty']; // marked with * on the Add Trade form; every other field is optional
+const MISSING_KEYS = ['openMs', 'closeMs', 'entryPrice', 'exitPrice', 'fee', 'swap', 'pnl', 'risk', 'outcome', ...SCORE_LABELS.map(([k]) => scoreField(k)), 'entryVideo', 'exitVideo', 'entryReason', 'exitReason'];
+const isRawMissing = (key, text) => { const v = String(text).trim(); return ['entryPrice', 'exitPrice'].includes(key) ? !(Number(v) > 0) : v === ''; };
 
 const SCORE_OPTIONS = [['', '— not set'], ...[1, 2, 3, 4, 5].map(n => [String(n), String(n)])];
 const TRADE_FORM = [
@@ -3435,7 +3661,7 @@ const TRADE_FORM = [
     { key: 'qty', label: 'Qty', kind: 'number' },
     { key: 'fee', label: 'Fee', kind: 'number', money: true, hint: 'Shown as a positive cost.' },
     { key: 'swap', label: 'Swap fees', kind: 'number', money: true },
-    { key: 'pnl', label: 'Net P&L', kind: 'number', money: true, hint: 'Not auto-calculated: stored as entered (the CSV value already includes fee and swap).' },
+    { key: 'pnl', label: 'Net P&L', kind: 'number', money: true, hint: 'Optional. Not auto-calculated: stored as entered (the CSV value already includes fee and swap). Leave empty if unknown; the trade is then left out of P&L statistics.' },
     { key: 'risk', label: 'Risk', kind: 'number', money: true, hint: 'Amount at risk; leave empty if unknown.' },
   ] },
   { title: 'Review', fields: [
@@ -3481,19 +3707,31 @@ function tradeFieldView(def, trade, fields, raw) {
 
 function tradeFieldEdit(def, trade, raw) {
   const k = def.key, id = `tmf-${k}`, v = raw[k] == null ? '' : raw[k];
-  const missable = MISSING_KEYS.includes(k);
+  const missable = MISSING_KEYS.includes(k) && !trade.draft; // a blank new trade would flag every optional field
   const missing = missable && isRawMissing(k, v);
-  const cls = `tm-field${def.wide ? ' wide' : ''}${missing ? ' was-missing' : ''}`;
+  const cls = `tm-field${def.wide || (trade.draft && k === 'symbol') ? ' wide' : ''}${missing ? ' was-missing' : ''}`;
   const badge = missable ? ` <span class="tm-missing" data-missing-for="${k}"${missing ? '' : ' hidden'}>Missing</span>` : '';
-  const label = `<label class="f-label" for="${id}">${esc(def.label)}${badge}</label>`;
+  const required = trade.draft && REQUIRED_KEYS.includes(k) ? ' <span class="tm-req" aria-hidden="true">*</span>' : '';
+  const label = `<label class="f-label" for="${id}">${esc(def.label)}${required}${badge}</label>`;
   if (def.kind === 'readonly') {
     return `<div class="${cls}"><span class="f-label">${esc(def.label)}</span><div class="tm-value">${esc(String(trade.id))}</div><span class="hint">${esc(def.hint)}</span></div>`;
   }
   const attrs = `id="${id}" data-key="${k}" aria-describedby="tmm-${k}${def.hint ? ` tmh-${k}` : ''}"`;
   let control;
-  if (def.kind === 'select') {
+  if (k === 'symbol' && trade.draft) {
+    // Add form: instrument buttons plus "Other" with a text box; the hidden input keeps the value that readTradeForm and the validator read.
+    const other = v !== '' && !SYMBOL_PRESETS.includes(v);
+    control = `<input type="hidden" value="${esc(v)}" ${attrs}><div class="tm-chips" role="group" aria-label="${esc(def.label)}">`
+      + SYMBOL_PRESETS.map(s => `<button type="button" class="tm-chip" data-symbol="${s}" aria-pressed="${v === s}">${s}</button>`).join('')
+      + `<button type="button" class="tm-chip" data-symbol-other aria-pressed="${other}">Other</button></div>`
+      + `<input class="f-input tm-other" id="tmSymbolOther" type="text" autocomplete="off" spellcheck="false" placeholder="Enter symbol" aria-label="Other symbol" value="${other ? esc(v) : ''}"${other ? '' : ' hidden'}>`;
+  } else if (k === 'side' && trade.draft) {
+    // Add form: Buy / Sell buttons; the hidden input keeps the value that readTradeForm and the validator read.
+    control = `<input type="hidden" value="${esc(v)}" ${attrs}><div class="tm-seg" role="group" aria-label="${esc(def.label)}">`
+      + ['Buy', 'Sell'].map(s => `<button type="button" class="tm-side ${s.toLowerCase()}" data-side="${s}" aria-pressed="${v === s}">${s}</button>`).join('') + '</div>';
+  } else if (def.kind === 'select') {
     const opts = def.options.map(([val, text]) => [val, text]);
-    if (!opts.some(([val]) => val.toLowerCase() === v.toLowerCase())) opts.push([v, v]);
+    if (!opts.some(([val]) => val.toLowerCase() === v.toLowerCase())) opts.push([v, v || '— select']);
     control = `<select class="f-input" ${attrs}>${opts.map(([val, text]) => `<option value="${esc(val)}"${val.toLowerCase() === v.toLowerCase() ? ' selected' : ''}>${esc(text)}</option>`).join('')}</select>`;
   } else if (def.kind === 'area') {
     control = `<textarea class="f-input" rows="3" ${attrs}>${esc(v)}</textarea>`;
@@ -3513,7 +3751,7 @@ function tradeFieldEdit(def, trade, raw) {
 
 function tradeDerivedHtml(t) {
   const rows = [
-    ['Trading day', `${WEEKDAYS[t.weekday]} ${fullDay(t.date)}`],
+    ['Trading day', t.date ? `${WEEKDAYS[t.weekday]} ${fullDay(t.date)}` : DASH],
     ['Hold time', Number.isFinite(t.holdMin) ? `${t.holdMin.toFixed(1)} min` : DASH],
     ['Setup type', t.setup || DASH],
     ['Tags', tagLabels(t).join(', ') || DASH],
@@ -3525,15 +3763,16 @@ function tradeDerivedHtml(t) {
     + '</dl></section>';
 }
 
-/** The dialog body for a trade: read-only values with "Missing" badges (view) or labelled inputs (edit). `raw` is the text of every field. */
+/** The dialog body for a trade: read-only values with "Missing" badges (view) or labelled inputs (edit, or add for a draft `trade` that only has its Trade No). `raw` is the text of every field. */
 function renderTradeForm(trade, mode, raw) {
-  const edit = mode === 'edit';
-  const fields = tradeToFields(trade);
+  const add = mode === 'add', edit = mode === 'edit' || add;
+  const fields = add ? null : tradeToFields(trade);
   const sections = TRADE_FORM.map(sec => {
     const cells = sec.fields.map(def => (edit ? tradeFieldEdit(def, trade, raw) : tradeFieldView(def, trade, fields, raw))).join('');
     const total = sec.title === 'Review' ? `<div class="tm-total" id="tmTotal">${totalScoreHtml(raw)}</div>` : '';
     return `<section class="tm-section"><h3 class="tm-h">${esc(sec.title)}</h3>${edit ? `<div class="tm-grid">${cells}</div>` : `<dl class="tm-grid">${cells}</dl>`}${total}</section>`;
   });
+  if (add) return sections.join('');
   return `<div class="tm-tools"><label class="tm-check"><input type="checkbox" id="tmOnlyMissing"> Highlight missing only</label></div>`
     + `<p class="tm-none" id="tmNone" hidden>Nothing is missing on this trade.</p>${sections.join('')}${tradeDerivedHtml(trade)}`;
 }
@@ -3555,7 +3794,7 @@ function readTradeForm() {
 
 const isTradeFormDirty = () => {
   const m = tradeModal;
-  if (m.mode !== 'edit' || !m.initial) return false;
+  if (m.mode === 'view' || !m.initial) return false;
   const raw = readTradeForm();
   return EDIT_FIELDS.some(k => raw[k] !== m.initial[k]);
 };
@@ -3574,6 +3813,7 @@ function paintTradeErrors(errors) {
 /** Footer buttons, the title and the edited badge for the current mode. */
 function syncTradeModalChrome() {
   const m = tradeModal, trade = modalTrade();
+  if (m.mode === 'add') { syncAddChrome(); return; }
   if (!trade) return;
   const edit = m.mode === 'edit', confirming = !!m.confirm;
   $('tmTitle').textContent = `Trade #${trade.id} · ${trade.symbol}`;
@@ -3590,16 +3830,17 @@ function syncTradeModalChrome() {
 
 /** Live feedback while editing: missing badges, the Open links, the total score, inline errors and the Save button. */
 function syncTradeForm() {
-  if (tradeModal.mode !== 'edit') return;
+  if (tradeModal.mode === 'view') return;
   const raw = readTradeForm(), trade = modalTrade();
-  $('tmBody').querySelectorAll('[data-missing-for]').forEach(b => { b.hidden = !isRawMissing(b.dataset.missingFor, raw[b.dataset.missingFor]); });
+  const body = tradeModal.mode === 'add' ? $('atBody') : $('tmBody');
+  body.querySelectorAll('[data-missing-for]').forEach(b => { b.hidden = !isRawMissing(b.dataset.missingFor, raw[b.dataset.missingFor]); });
   ['entryVideo', 'exitVideo'].forEach(k => {
     const a = $(`tmo-${k}`), ok = urlOk(raw[k]);
     a.hidden = !ok;
     if (ok) a.href = raw[k].trim();
   });
   $('tmTotal').innerHTML = totalScoreHtml(raw);
-  paintTradeErrors(validateTradeFields(raw, tradeToFields(trade)).errors);
+  paintTradeErrors(validateTradeFields(raw, trade ? tradeToFields(trade) : {}).errors);
   syncTradeModalChrome();
 }
 
@@ -3669,10 +3910,111 @@ function requestCloseTradeModal() {
   closeTradeModal();
 }
 
+/* ---- Add Trade page: the form of the shared modal, rendered as a page of its own (hash #add-trade) ---- */
+
+const ADD_PAGE = 'add-trade';
+const addPage = { from: '', confirming: false };
+let addDraft = null; // unsaved form text, kept while the user visits another page (cleared by Cancel, a successful add and loading a file)
+
+/** The discard confirm bar of the Add Trade page. */
+function syncAddChrome() {
+  $('atConfirm').hidden = !addPage.confirming;
+  $('atActions').hidden = addPage.confirming;
+}
+
+function setAddConfirm(on) {
+  addPage.confirming = on;
+  syncAddChrome();
+  if (on) $('atConfirmNo').focus(); else $('atCancel').focus();
+}
+
+/** Fill the page with a blank form (or the saved draft) and the next free Trade No. Called by showPage. */
+function renderAddPage() {
+  const m = tradeModal;
+  Object.assign(m, { mode: 'add', confirm: null, touched: new Set(), attempted: false, initial: null });
+  addPage.confirming = false;
+  $('tmBody').innerHTML = ''; // the dialog and the page share field ids
+  const paint = raw => { $('atBody').innerHTML = renderTradeForm({ id: nextTradeNo(), draft: true }, 'add', raw); };
+  paint(fieldsToRaw({}));
+  // Compare against what the controls actually hold (a select or date input may normalise the text it was given).
+  m.initial = readTradeForm();
+  if (addDraft) paint(addDraft);
+  $('atSave').disabled = false;
+  syncTradeForm();
+  $('atBody').querySelector('.tm-chip').focus({ preventScroll: true });
+}
+
+/** Called by showPage when the page is left: keep unsaved text as a draft and empty the form. */
+function teardownAddPage() {
+  const m = tradeModal;
+  addDraft = isTradeFormDirty() ? readTradeForm() : null;
+  Object.assign(m, { mode: 'view', confirm: null, touched: new Set(), attempted: false, initial: null });
+  addPage.confirming = false;
+  $('atBody').innerHTML = '';
+}
+
+/** Forget the unsaved form (Cancel, a successful add, a newly loaded file). */
+function discardAddDraft() {
+  addDraft = null;
+  if (pageNav.current === ADD_PAGE) tradeModal.initial = null;
+}
+
+/** Leave the page for `target` without leaving the Add Trade entry in the browser history. */
+function closeAddPage(target) {
+  discardAddDraft();
+  try { history.replaceState(null, '', `${location.pathname}${location.search}#${target}`); } catch (err) { /* file:// */ }
+  if (showPage(target)) window.scrollTo({ top: 0, behavior: 'instant' });
+  $('addTradeBtn').focus({ preventScroll: true });
+}
+
+function openAddTradePage() {
+  if (!tradeEditable || !fullJournal || tradeModal.open) return;
+  if (pageNav.current === ADD_PAGE) { $('atBody').querySelector('.tm-chip').focus(); return; }
+  addPage.from = pageNav.current;
+  if (location.hash === `#${ADD_PAGE}`) goToHash(); else location.hash = ADD_PAGE;
+}
+
+/** Cancel: confirm first when there is unsaved text. */
+function requestCancelAddTrade() {
+  if (addPage.confirming) { setAddConfirm(false); return; }
+  if (isTradeFormDirty()) { setAddConfirm(true); return; }
+  closeAddPage(pageNav.ids.includes(addPage.from) ? addPage.from : pageNav.ids[0]);
+}
+
+/** Validate the Add Trade form and add the trade; the page stays open with the errors or the failure message when that does not work. */
+function submitAddTrade() {
+  const m = tradeModal;
+  m.attempted = true;
+  const result = validateTradeFields(readTradeForm());
+  paintTradeErrors(result.errors);
+  if (!result.ok) {
+    const first = $('atBody').querySelector('[aria-invalid="true"]');
+    if (first) (first.type === 'hidden' ? first.parentElement.querySelector('.tm-other:not([hidden]), .tm-side, .tm-chip') : first).focus();
+    return;
+  }
+  $('atSave').disabled = true;
+  let done;
+  try {
+    done = addTrade(result.fields);
+  } catch (err) {
+    console.error(err);
+    $('atSave').disabled = false;
+    showToast(`Could not add the trade: ${err.message}`);
+    return;
+  }
+  closeAddPage('trades');
+  const { tradeNo } = done, hidden = `Trade #${tradeNo} is hidden by the current filters`;
+  showToast(done.persisted
+    ? (done.hidden ? `Added. ${hidden}` : `Trade #${tradeNo} added`)
+    : `Added for this session only – use Export CSV to keep it${done.hidden ? `. ${hidden}` : ''}`);
+}
+
 function submitTradeForm(e) {
   e.preventDefault();
   const m = tradeModal, trade = modalTrade();
-  if (m.mode !== 'edit' || m.confirm || !trade || !isTradeFormDirty()) return;
+  if (m.mode === 'add') { if (!addPage.confirming) submitAddTrade(); return; }
+  if (m.confirm) return;
+  if (m.mode !== 'edit' || !trade || !isTradeFormDirty()) return;
   m.attempted = true;
   const result = validateTradeFields(readTradeForm(), tradeToFields(trade));
   paintTradeErrors(result.errors);
@@ -3728,10 +4070,9 @@ function wireTradeRows(box, scope) {
   });
 }
 
-function wireTradeModal() {
-  wireTradeRows($('tradeLogTable'), 'tradeLogTable');
-  wireTradeRows($('calDetail'), 'calDetail');
-  const m = tradeModal, form = $('tmForm');
+/** Input, blur, click and submit handling shared by the dialog's form and the Add Trade page's form. */
+function wireTradeFormEvents(form) {
+  const m = tradeModal;
   const touch = key => {
     m.touched.add(key);
     if (key === 'openMs' || key === 'closeMs') { m.touched.add('openMs'); m.touched.add('closeMs'); }
@@ -3744,12 +4085,60 @@ function wireTradeModal() {
     syncTradeForm();
   };
   form.addEventListener('input', onField);
+  form.addEventListener('input', e => {
+    if (e.target.id !== 'tmSymbolOther') return;
+    const symbol = $('tmf-symbol');
+    symbol.value = e.target.value;
+    symbol.dispatchEvent(new Event('input', { bubbles: true }));
+  });
   form.addEventListener('change', onField);
   form.addEventListener('focusout', e => {
-    const key = e.target.dataset && e.target.dataset.key;
-    if (key && m.mode === 'edit') { touch(key); syncTradeForm(); }
+    // Moving from the "Other" box straight to another symbol button is not leaving the field empty.
+    if (e.target.id === 'tmSymbolOther' && e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest('.tm-chip')) return;
+    const key = e.target.id === 'tmSymbolOther' ? 'symbol' : e.target.dataset && e.target.dataset.key;
+    if (key && m.mode !== 'view') { touch(key); syncTradeForm(); }
   });
   form.addEventListener('submit', submitTradeForm);
+  form.addEventListener('click', e => {
+    const chip = e.target.closest ? e.target.closest('.tm-chip') : null;
+    if (chip) {
+      const symbol = $('tmf-symbol'), other = $('tmSymbolOther'), isOther = chip.hasAttribute('data-symbol-other');
+      chip.parentElement.querySelectorAll('.tm-chip').forEach(b => b.setAttribute('aria-pressed', String(b === chip)));
+      other.hidden = !isOther;
+      symbol.value = isOther ? other.value : chip.dataset.symbol;
+      if (isOther) {
+        // Opening the box is not an error yet: it shows after blur or a submit attempt, like the other fields.
+        if (!m.attempted) m.touched.delete('symbol');
+        syncTradeForm();
+        other.focus();
+      } else {
+        symbol.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return;
+    }
+    const btn = e.target.closest ? e.target.closest('.tm-side') : null;
+    if (!btn) return;
+    const side = $('tmf-side');
+    side.value = btn.dataset.side;
+    btn.parentElement.querySelectorAll('.tm-side').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+    side.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function wireTradeModal() {
+  wireTradeRows($('tradeLogTable'), 'tradeLogTable');
+  wireTradeRows($('calDetail'), 'calDetail');
+  const m = tradeModal;
+  wireTradeFormEvents($('tmForm'));
+  wireTradeFormEvents($('atForm'));
+  $('addTradeBtn').addEventListener('click', openAddTradePage);
+  $('atCancel').addEventListener('click', requestCancelAddTrade);
+  $('atConfirmNo').addEventListener('click', () => setAddConfirm(false));
+  $('atConfirmYes').addEventListener('click', () => closeAddPage(pageNav.ids.includes(addPage.from) ? addPage.from : pageNav.ids[0]));
+  // Unsaved text on the page, or a draft kept from an earlier visit, would be lost by closing or reloading the tab.
+  window.addEventListener('beforeunload', e => {
+    if ((pageNav.current === ADD_PAGE && isTradeFormDirty()) || addDraft) { e.preventDefault(); e.returnValue = ''; }
+  });
   $('tmEdit').addEventListener('click', () => {
     setTradeModalMode('edit');
     const inputs = [...$('tmBody').querySelectorAll('.f-input')].filter(el => el.offsetParent !== null);
@@ -3814,11 +4203,15 @@ function pageOf(id) {
 
 /** Show one page and hide the rest. Returns true when the page changed. */
 function showPage(id) {
-  if (!pageNav.ids.includes(id)) return false;
-  const changed = id !== pageNav.current;
+  if (!pageNav.ids.includes(id) && id !== ADD_PAGE) return false;
+  const changed = id !== pageNav.current, leaving = changed && pageNav.current === ADD_PAGE;
+  if (leaving) teardownAddPage();
   pageNav.current = id;
   document.querySelectorAll('section[data-page]').forEach(s => s.classList.toggle('is-active', s.dataset.page === id));
   setActiveNav(id);
+  if (changed && id === ADD_PAGE) renderAddPage();
+  // The "no trades match" notice belongs to the dashboard pages, not to the Add Trade page.
+  if (changed && (leaving || id === ADD_PAGE)) $('filterEmpty').hidden = id === ADD_PAGE || !(fullJournal && !currentAnalytics);
   if (changed) {
     // Charts and the calendar were laid out while hidden; re-measure them now that the page is visible.
     Object.values(charts).forEach(c => c.resize());
@@ -3829,8 +4222,16 @@ function showPage(id) {
 
 /** Route to the page named by the URL hash (a page id, or any element id inside a page) and scroll to the target. */
 function goToHash() {
-  const id = location.hash.slice(1);
-  const changed = showPage(pageOf(id) || pageNav.current || pageNav.ids[0]);
+  let id = location.hash.slice(1);
+  if (id === ADD_PAGE && !(tradeEditable && fullJournal)) {
+    // Only a loaded trade-format CSV can take a new trade.
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (err) { /* file:// */ }
+    id = '';
+  }
+  let page = pageOf(id) || pageNav.current || pageNav.ids[0];
+  // Back to an address without a page (or with another page's) must not leave the Add Trade page showing.
+  if (page === ADD_PAGE && id !== ADD_PAGE) page = pageNav.ids.includes(addPage.from) ? addPage.from : pageNav.ids[0];
+  const changed = showPage(page);
   revealTarget(id);
   const el = id ? document.getElementById(id) : null;
   if (el && !el.matches('section[data-page]')) el.scrollIntoView();
@@ -3940,42 +4341,69 @@ function renderSubtitle(shown, filtered) {
 /** Parse once, reset the filters (or restore them from the URL on the first load), then refresh. */
 function loadFile(text, name) {
   try {
-    const journal = /^\s*(?:[^,\r\n]*,)?\s*symbol\s*,/i.test(text) ? parseTradesCsv(text) : parseJournal(text);
-    if (!journal.trades.length) throw new Error('No closed trades found. Expected a trades CSV (Symbol, Side, Open Date, Close Date, Entry Price, Exit Price, Qty, Fee, Swap Fees, Net P&L) or a journal .md with a "Trade-by-Trade Detail" section.');
-    prepareTradeEdits(journal, name);
-    fullJournal = journal;
-    sourceName = name;
-    filterCtx = buildFilterContext(journal);
-    filters = urlFiltersPending ? filtersFromQuery(new URLSearchParams(location.search), filterCtx) : defaultFilters();
-    urlFiltersPending = false;
-
-    $('emptyState').hidden = true;
-    $('filterToggle').hidden = false;
-    $('mainNav').hidden = false;
-    $('dashboard').hidden = false;
-    renderDailyLimits();
-    showError('');
-    $('chartBanner').hidden = chartsAvailable();
-    renderMultiOptions();
-    applyCapabilities();
-    resetTradeLog();
-    calDayKey = null;
-    refresh();
-    syncStickyOffsets();
-    updateNavFade();
-    if (deepLinkPending) {
-      // Old bookmarks such as #equity could not scroll while the dashboard was hidden.
-      deepLinkPending = false;
-      requestAnimationFrame(goToHash);
-    } else {
-      // A file the user picks starts at Overview, not at a stale hash or restored scroll position.
-      try { if (location.hash) history.replaceState(null, '', location.pathname + location.search); } catch (err) { /* file:// */ }
-      window.scrollTo({ top: 0, behavior: 'instant' });
-      showPage(pageNav.ids[0]);
-    }
+    const journal = isTradesCsv(text) ? parseTradesCsv(text) : parseJournal(text);
+    if (!journal.trades.length) throw new Error('No closed trades found. Expected a trades CSV (required columns: Trade No, Symbol, Side, Qty; all others are optional, e.g. Open Date, Close Date, Entry Price, Exit Price, Fee, Swap Fees, Net P&L) or a journal .md with a "Trade-by-Trade Detail" section.');
+    openJournal(journal, name);
   } catch (err) {
     console.error(err);
     showError(`Could not analyse journal: ${err.message}`);
+  }
+}
+
+const MANUAL_JOURNAL = 'Manual Journal';
+
+/** Open the dashboard on an empty journal; trades saved under this name come back through prepareTradeEdits. */
+function startManualJournal() {
+  try {
+    openJournal({ title: 'Trade History', period: '', headline: {}, trades: [], hours: [], findings: [], recommendations: [], openPositions: 0 }, MANUAL_JOURNAL);
+    const add = $('filterEmptyAdd');
+    if (!add.hidden) add.focus({ preventScroll: true });
+  } catch (err) {
+    console.error(err);
+    showError(`Could not open journal: ${err.message}`);
+  }
+}
+
+/** Label the Start Journaling buttons "Continue journaling" when manual trades are saved. */
+function labelStartJournal() {
+  const saved = parseAddedStore(storeGet(STORE_ADDED_TRADES)).files[MANUAL_JOURNAL];
+  document.querySelectorAll('.start-label').forEach(el => { el.textContent = saved ? 'Continue journaling' : 'Start Journaling'; });
+}
+
+/** Everything after parsing: set up the edits, filters and controls for `journal`, then show the dashboard. */
+function openJournal(journal, name) {
+  prepareTradeEdits(journal, name);
+  fullJournal = journal;
+  discardAddDraft();
+  sourceName = name;
+  filterCtx = buildFilterContext(journal);
+  filters = urlFiltersPending ? filtersFromQuery(new URLSearchParams(location.search), filterCtx) : defaultFilters();
+  urlFiltersPending = false;
+
+  $('emptyState').hidden = true;
+  $('filterToggle').hidden = false;
+  $('mainNav').hidden = false;
+  $('addTradeBtn').hidden = !tradeEditable;
+  $('dashboard').hidden = false;
+  renderDailyLimits();
+  showError('');
+  $('chartBanner').hidden = chartsAvailable();
+  renderMultiOptions();
+  applyCapabilities();
+  resetTradeLog();
+  calDayKey = null;
+  refresh();
+  syncStickyOffsets();
+  updateNavFade();
+  if (deepLinkPending) {
+    // Old bookmarks such as #equity could not scroll while the dashboard was hidden.
+    deepLinkPending = false;
+    requestAnimationFrame(goToHash);
+  } else {
+    // A file the user picks starts at Overview, not at a stale hash or restored scroll position.
+    try { if (location.hash) history.replaceState(null, '', location.pathname + location.search); } catch (err) { /* file:// */ }
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    showPage(pageNav.ids[0]);
   }
 }
 
@@ -3993,10 +4421,18 @@ function refresh({ keepPage = false } = {}) {
     renderSubtitle(trades.length, filtered);
     document.querySelectorAll('.filter-note:not(#hourNote)').forEach(n => { n.hidden = !filtered; });
     // Charts need a visible container to size themselves, so reveal the dashboard before drawing.
-    $('filterEmpty').hidden = !empty;
+    $('filterEmpty').hidden = !empty || pageNav.current === ADD_PAGE;
     $('dashboardContent').hidden = empty;
-    $('mainNav').hidden = empty;
+    // With no matching trades only Add Trade stays in the nav, so a trade can still be added.
+    $('mainNav').hidden = empty && !tradeEditable;
+    pageNav.links.forEach(a => { a.hidden = empty; });
     if (empty) {
+      // No trades at all (a new journal) needs onboarding, not a "reset filters" prompt.
+      const none = fullJournal.trades.length === 0;
+      $('filterEmptyTitle').textContent = none ? 'No trades yet' : 'No trades match the current filters';
+      $('filterEmptyText').textContent = none ? 'Add your first trade to see your metrics, charts, calendar and insights.' : 'Widen or remove a filter to see your data again.';
+      $('filterEmptyReset').hidden = none;
+      $('filterEmptyAdd').hidden = !(none && tradeEditable);
       currentAnalytics = null;
       destroyCharts();
       return;
@@ -4010,6 +4446,7 @@ function refresh({ keepPage = false } = {}) {
     currentAnalytics = a;
 
     renderKPIs(a);
+    renderDataNote(a);
     renderDiscipline(a);
     renderOutcomeCard(a);
     renderDailyDiscipline(a);
@@ -4260,6 +4697,9 @@ function wireUi() {
   wireScoreTips($('calDetail'));
 
   $('sampleLoad').addEventListener('click', () => loadFile(sampleCsv(), 'sample-trades.csv'));
+  labelStartJournal();
+  ['startJournal', 'startJournalStep'].forEach(id => $(id).addEventListener('click', startManualJournal));
+  $('filterEmptyAdd').addEventListener('click', openAddTradePage);
   $('templateDownload').addEventListener('click', () => downloadText('trades-template.csv', CSV_TEMPLATE, 'text/csv;charset=utf-8'));
   $('fileInput').addEventListener('change', e => { if (e.target.files[0]) readFile(e.target.files[0]); e.target.value = ''; });
 
@@ -4301,5 +4741,5 @@ if (typeof document !== 'undefined') {
   document.addEventListener('DOMContentLoaded', boot);
 }
 if (typeof module !== 'undefined') {
-  module.exports = { parseJournal, parseTradesCsv, finalizeTrades, cleanUrl, parseOutcome, parseScore, parseRisk, parseReason, parseTradeNo, EDIT_FIELDS, tradeToFields, fieldsToPatch, fieldsToRaw, validateTradeFields, diffFields, sanitizeOverrides, applyEdits, rebuildJournal, parseEditStore, setTradeOverrides, analyze, reconcile, buildInsights, parseMoney, formatDayMetrics, applyFilters, defaultFilters, TRADE_COLUMNS, pickColumns, matchTrades, sortTrades, tradeLogRows, pageWindow, tradeRowHtml, tradeFooterHtml, buildCsv, currentTradingDayKey, tradingDayOf, dailyLimitsStatus, dailyLimitsMessage, TRADING_DEFAULTS, parseSetting, sanitizeSettings, rulesSummary, dailyDisciplineSummary };
+  module.exports = { parseJournal, parseTradesCsv, isTradesCsv, hasPnl, hasDay, isTimed, summarize, hoursOf, costsOf, parseTradeTime, finalizeTrades, cleanUrl, parseOutcome, parseScore, parseRisk, parseReason, parseTradeNo, EDIT_FIELDS, tradeToFields, fieldsToPatch, fieldsToRaw, validateTradeFields, diffFields, sanitizeOverrides, applyEdits, rebuildJournal, parseEditStore, setTradeOverrides, analyze, reconcile, buildInsights, parseMoney, formatDayMetrics, applyFilters, defaultFilters, TRADE_COLUMNS, pickColumns, matchTrades, sortTrades, tradeLogRows, pageWindow, tradeRowHtml, tradeFooterHtml, buildCsv, currentTradingDayKey, tradingDayOf, dailyLimitsStatus, dailyLimitsMessage, TRADING_DEFAULTS, parseSetting, sanitizeSettings, rulesSummary, dailyDisciplineSummary };
 }
