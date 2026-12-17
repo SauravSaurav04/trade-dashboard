@@ -3665,8 +3665,8 @@ const TRADE_FORM = [
     { key: 'risk', label: 'Risk', kind: 'number', money: true, hint: 'Amount at risk; leave empty if unknown.' },
   ] },
   { title: 'Review', fields: [
-    { key: 'outcome', label: 'Outcome', kind: 'select', options: [['', '— not set'], ['1', 'Yes (1)'], ['0', 'No (0)']], hint: 'Does the trade meet your strategy?' },
-    ...SCORE_LABELS.map(([k, label]) => ({ key: scoreField(k), label, kind: 'select', options: SCORE_OPTIONS, suffix: ' / 5' })),
+    { key: 'outcome', label: 'Outcome', kind: 'select', buttons: true, tones: { 1: 'good', 0: 'bad' }, options: [['', '— not set'], ['1', 'Yes (1)'], ['0', 'No (0)']], hint: 'Does the trade meet your strategy?' },
+    ...SCORE_LABELS.map(([k, label]) => ({ key: scoreField(k), label, kind: 'select', buttons: true, options: SCORE_OPTIONS, suffix: ' / 5' })),
   ] },
   { title: 'Media & notes', fields: [
     { key: 'entryVideo', label: 'Entry chart video link', kind: 'url', wide: true },
@@ -3705,6 +3705,17 @@ function tradeFieldView(def, trade, fields, raw) {
   return `<div class="tm-field${def.wide ? ' wide' : ''}${missing ? ' was-missing' : ''}"><dt class="f-label">${esc(def.label)}</dt><dd class="tm-value">${body}</dd></div>`;
 }
 
+/** Single-select button group for a select-kind field; the hidden input keeps the value that readTradeForm and the validator read. The empty option has no button: clicking the selected button again clears it. */
+function choiceButtonsHtml(def, v, attrs) {
+  const opts = def.options.map(([val, text]) => [val, text]);
+  if (!opts.some(([val]) => val.toLowerCase() === v.toLowerCase())) opts.push([v, v || '— select']); // keep an unknown saved value
+  return `<input type="hidden" value="${esc(v)}" ${attrs}><div class="tm-seg tm-choice" role="group" aria-label="${esc(def.label)}" title="Click the selected option again to clear it">`
+    + opts.filter(([val]) => val !== '').map(([val, text]) => {
+      const tone = def.tones && def.tones[val] ? ` data-tone="${def.tones[val]}"` : '';
+      return `<button type="button" class="tm-opt" data-value="${esc(val)}"${tone} aria-pressed="${val.toLowerCase() === v.toLowerCase()}">${esc(text)}</button>`;
+    }).join('') + '</div>';
+}
+
 function tradeFieldEdit(def, trade, raw) {
   const k = def.key, id = `tmf-${k}`, v = raw[k] == null ? '' : raw[k];
   const missable = MISSING_KEYS.includes(k) && !trade.draft; // a blank new trade would flag every optional field
@@ -3729,6 +3740,8 @@ function tradeFieldEdit(def, trade, raw) {
     // Add form: Buy / Sell buttons; the hidden input keeps the value that readTradeForm and the validator read.
     control = `<input type="hidden" value="${esc(v)}" ${attrs}><div class="tm-seg" role="group" aria-label="${esc(def.label)}">`
       + ['Buy', 'Sell'].map(s => `<button type="button" class="tm-side ${s.toLowerCase()}" data-side="${s}" aria-pressed="${v === s}">${s}</button>`).join('') + '</div>';
+  } else if (def.kind === 'select' && def.buttons) {
+    control = choiceButtonsHtml(def, v, attrs);
   } else if (def.kind === 'select') {
     const opts = def.options.map(([val, text]) => [val, text]);
     if (!opts.some(([val]) => val.toLowerCase() === v.toLowerCase())) opts.push([v, v || '— select']);
@@ -3989,7 +4002,7 @@ function submitAddTrade() {
   paintTradeErrors(result.errors);
   if (!result.ok) {
     const first = $('atBody').querySelector('[aria-invalid="true"]');
-    if (first) (first.type === 'hidden' ? first.parentElement.querySelector('.tm-other:not([hidden]), .tm-side, .tm-chip') : first).focus();
+    if (first) (first.type === 'hidden' ? first.parentElement.querySelector('.tm-other:not([hidden]), .tm-side, .tm-chip, .tm-opt') : first).focus();
     return;
   }
   $('atSave').disabled = true;
@@ -4099,6 +4112,13 @@ function wireTradeFormEvents(form) {
     if (key && m.mode !== 'view') { touch(key); syncTradeForm(); }
   });
   form.addEventListener('submit', submitTradeForm);
+  form.addEventListener('keydown', e => {
+    const opt = e.target.closest ? e.target.closest('.tm-opt') : null;
+    if (!opt || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+    const all = [...opt.parentElement.querySelectorAll('.tm-opt')];
+    const next = all[all.indexOf(opt) + (e.key === 'ArrowRight' ? 1 : -1)];
+    if (next) { e.preventDefault(); next.focus(); }
+  });
   form.addEventListener('click', e => {
     const chip = e.target.closest ? e.target.closest('.tm-chip') : null;
     if (chip) {
@@ -4114,6 +4134,15 @@ function wireTradeFormEvents(form) {
       } else {
         symbol.dispatchEvent(new Event('input', { bubbles: true }));
       }
+      return;
+    }
+    const opt = e.target.closest ? e.target.closest('.tm-opt') : null;
+    if (opt) {
+      const input = opt.closest('.tm-field').querySelector('input[type="hidden"][data-key]');
+      const clear = opt.getAttribute('aria-pressed') === 'true';
+      input.value = clear ? '' : opt.dataset.value;
+      opt.parentElement.querySelectorAll('.tm-opt').forEach(b => b.setAttribute('aria-pressed', String(!clear && b === opt)));
+      input.dispatchEvent(new Event('input', { bubbles: true }));
       return;
     }
     const btn = e.target.closest ? e.target.closest('.tm-side') : null;

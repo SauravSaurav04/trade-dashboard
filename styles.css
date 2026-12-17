@@ -916,16 +916,19 @@ body.modal-open { overflow: hidden; }
 .tm-field textarea.f-input { resize: vertical; min-height: 76px; }
 .tm-seg { display: flex; gap: 8px; }
 .tm-chips { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; }
-.tm-side, .tm-chip {
+.tm-side, .tm-chip, .tm-opt {
   flex: 1; min-height: 38px; padding: 8px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-2);
   color: var(--muted); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer;
   transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 }
-.tm-side:hover, .tm-chip:hover { border-color: #3b4152; color: var(--text); }
-.tm-chip[aria-pressed="true"] { background: var(--blue); border-color: var(--blue); color: #fff; }
-.tm-side.buy[aria-pressed="true"] { background: rgba(38, 166, 154, 0.16); border-color: var(--green); color: var(--green); }
-.tm-side.sell[aria-pressed="true"] { background: rgba(239, 83, 80, 0.16); border-color: var(--red); color: var(--red); }
-.tm-field:has([aria-invalid="true"]) :is(.tm-side, .tm-chip):not([aria-pressed="true"]), .tm-field:has([aria-invalid="true"]) .tm-other { border-color: var(--red); }
+.tm-side:hover, .tm-chip:hover, .tm-opt:hover { border-color: #3b4152; color: var(--text); }
+.tm-chip[aria-pressed="true"], .tm-opt[aria-pressed="true"] { background: var(--blue); border-color: var(--blue); color: #fff; }
+.tm-side.buy[aria-pressed="true"], .tm-opt[data-tone="good"][aria-pressed="true"] { background: rgba(38, 166, 154, 0.16); border-color: var(--green); color: var(--green); }
+.tm-side.sell[aria-pressed="true"], .tm-opt[data-tone="bad"][aria-pressed="true"] { background: rgba(239, 83, 80, 0.16); border-color: var(--red); color: var(--red); }
+.tm-choice { flex-wrap: wrap; gap: 4px; }
+.tm-opt { flex: 1 1 0; min-width: 0; max-width: 84px; min-height: 28px; padding: 3px 8px; border-radius: 6px; font-size: 12.5px; }
+.tm-opt:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.tm-field:has([aria-invalid="true"]) :is(.tm-side, .tm-chip, .tm-opt):not([aria-pressed="true"]), .tm-field:has([aria-invalid="true"]) .tm-other { border-color: var(--red); }
 .tm-field .f-msg { color: var(--red); font-size: 12px; font-weight: 500; }
 .tm-value { margin: 0; font-size: 14.5px; font-weight: 500; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; word-break: break-word; }
 .tm-long { white-space: pre-wrap; font-weight: 400; line-height: 1.55; }
@@ -991,6 +994,7 @@ body.modal-open { overflow: hidden; }
   .tm-field.was-missing::before { left: -8px; }
   .tm-field .f-input, .tm-dialog .f-input { font-size: 16px; min-height: 42px; }
   .tm-side, .tm-chip { min-height: 42px; }
+  .tm-opt { min-height: 36px; }
   .tm-foot { padding: 12px 14px calc(12px + env(safe-area-inset-bottom, 0px)); }
   .tm-foot .btn { flex: 1 1 auto; }
   .tm-reset { margin-right: 0; flex-basis: 100%; order: 2; }
@@ -1008,7 +1012,7 @@ body.modal-open { overflow: hidden; }
 @media (max-width: 480px) { .at-actions .btn { flex: 1; min-width: 0; } }
 @media (prefers-reduced-motion: reduce) {
   .trade-modal:not([hidden]) .tm-dialog { animation: none; }
-  .tm-dialog .btn, .tm-field .f-input, .tm-open, .tbl tbody tr[data-trade-id], .tbl tbody tr[data-trade-id] td:first-child { transition: none; }
+  .tm-dialog .btn, .tm-field .f-input, .tm-opt, .tm-open, .tbl tbody tr[data-trade-id], .tbl tbody tr[data-trade-id] td:first-child { transition: none; }
   .tm-dialog .btn:not(.ghost):not(:disabled):hover { transform: none; }
   .toast, .toast.show { transition: none; transform: translate(-50%, 0); }
 }
